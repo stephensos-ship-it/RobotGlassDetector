@@ -16,10 +16,20 @@ def generate_launch_description():
             'robots', default_value='tiago1 tiago2',
             description='Robots to control and monitor, separated by spaces',
         ),
+        DeclareLaunchArgument(
+            'cpu', default_value='auto',
+            description='Shared pipeline CPU: auto (least busy), none, or a logical CPU number',
+        ),
+        DeclareLaunchArgument(
+            'params_file', default_value=str(settings),
+            description='ROS parameter file for both pipelines, including synthetic_load_ms',
+        ),
         ExecuteProcess(
             cmd=[
                 sys.executable, '-m', 'contention_scheduler.cpu_monitor',
-                '--robots', LaunchConfiguration('robots'), '--params-file', str(settings),
+                '--robots', LaunchConfiguration('robots'),
+                '--cpu', LaunchConfiguration('cpu'),
+                '--params-file', LaunchConfiguration('params_file'),
             ],
             output='screen',
         ),

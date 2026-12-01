@@ -34,6 +34,11 @@ def generate_launch_description():
         DeclareLaunchArgument('scenario', default_value='clear', choices=['clear', 'obstacle']),
         DeclareLaunchArgument('hallway', default_value='1', choices=['1', '2']),
         DeclareLaunchArgument('gzclient', default_value='True', choices=['True', 'False']),
+        DeclareLaunchArgument('cpu', default_value='auto',
+                             description='Shared pipeline CPU: auto, none, or a CPU number'),
+        DeclareLaunchArgument('params_file',
+                             default_value=str(pipelines / 'config/demo.yaml'),
+                             description='ROS parameter file for both pipelines'),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(world / 'launch/two_tiagos.launch.py')),
             launch_arguments={'gzclient': LaunchConfiguration('gzclient')}.items(),
@@ -45,5 +50,7 @@ def generate_launch_description():
         runner,
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(pipelines / 'launch/pipelines.launch.py')),
+            launch_arguments={'cpu': LaunchConfiguration('cpu'),
+                              'params_file': LaunchConfiguration('params_file')}.items(),
         ),
     ])

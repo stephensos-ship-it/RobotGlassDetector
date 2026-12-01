@@ -7,13 +7,14 @@ are y = 0 and y = 2.2. Each hallway has a 0.4 m box parked behind its outer wall
 
 ## Repeatable trials
 
-From the repository root on the host, rebuild this package after updating it and open
-a container shell (the workspace must already be set up):
+From a shell directly inside the container, rebuild after updating the checkout (the
+workspace must already be set up). No wrapper script is required:
 
 ```bash
-mac/tiago.sh up
-mac/tiago.sh setup --packages-select contention_world
-mac/tiago.sh shell
+cd /ws/tiago_jazzy_ws  # use your workspace path if mounted elsewhere
+source /opt/ros/jazzy/setup.bash
+colcon build --symlink-install --packages-select contention_scheduler contention_world
+source install/setup.bash
 ```
 
 Inside the container, run one of these commands:
@@ -31,6 +32,12 @@ ros2 launch contention_world trial.launch.py scenario:=obstacle hallway:=2
 
 Add `gzclient:=False` to any trial command to run without the Gazebo window. These ROS
 commands also work in a native ROS shell with the workspace sourced.
+
+Both pipelines now share the least busy allowed logical CPU selected at startup and
+generate synthetic CPU load. Override the CPU with `cpu:=2` (or `cpu:=none` to leave
+affinity unrestricted). Tune the load with `params_file:=/path/to/load.yaml`; see the
+[contention settings](../contention_scheduler/README.md#cpu-contention) for the file format.
+These options work directly with `ros2 launch contention_world trial.launch.py`.
 
 Each command starts a fresh world, controllers, both pipeline processes, and the CPU
 monitor. Run one trial at a time; no separate world or pipeline launch is needed. It holds

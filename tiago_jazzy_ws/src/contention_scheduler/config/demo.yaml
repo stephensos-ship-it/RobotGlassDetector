@@ -3,3 +3,4 @@
   ros__parameters:
     speed: 0.3          # m/s while the path is clear
     stop_distance: 1.0  # m ahead of the laser; anything nearer and inside the robot's width stops it
+    synthetic_load_ms: 16.0  # CPU ms per 20 ms real time, per robot; 0 disables, must be < 20

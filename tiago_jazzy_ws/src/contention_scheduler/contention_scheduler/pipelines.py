@@ -1,13 +1,16 @@
 """One robot's scan filter, local map and braking controller, executed directly."""
 
+import argparse
 import json
 import math
+import os
 from pathlib import Path
 import signal
 import time
 
 from geometry_msgs.msg import Twist
 import rclpy
+from rclpy.clock import Clock, ClockType
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import LaserScan
@@ -18,6 +21,7 @@ from contention_scheduler.reaction import gap_ahead, ReactionTimer
 CELL = 0.1         # local map grid size (m)
 MAP_REACH = 3.0    # map reach ahead and to either side (m)
 HALF_WIDTH = 0.35  # half the stopping zone's width (m)
+LOAD_PERIOD = 0.02  # synthetic work is released every 20 ms of real time
 
 
 class Pipeline(Node):
@@ -27,6 +31,10 @@ class Pipeline(Node):
         super().__init__('pipeline')
         self.speed = self.declare_parameter('speed', 0.3).value
         self.stop_distance = self.declare_parameter('stop_distance', 1.0).value
+        load_ms = self.declare_parameter('synthetic_load_ms', 0.0).value
+        if not math.isfinite(load_ms) or not 0.0 <= load_ms < LOAD_PERIOD * 1000:
+            raise ValueError('synthetic_load_ms must be finite and in [0, 20).')
+        self.synthetic_load_ns = int(load_ms * 1e6)
         # Where to share the latest reaction for the desktop display; empty means only log it.
         status_file = self.declare_parameter('status_file', '').value
         self.status_file = Path(status_file) if status_file else None
@@ -39,6 +47,18 @@ class Pipeline(Node):
         self.create_service(Trigger, 'check_hazard', self.check_hazard)
         self.create_timer(0.2, self.map)
         self.create_timer(0.05, self.control)
+        if self.synthetic_load_ns:
+            # The same executor does this work and the pipeline callbacks. A steady clock
+            # keeps CPU demand independent of Gazebo's speed, including when it is paused.
+            self.create_timer(LOAD_PERIOD, self.synthetic_load,
+                              clock=Clock(clock_type=ClockType.STEADY_TIME))
+        self.get_logger().info(f'Synthetic load: {load_ms:g} ms CPU every 20 ms real time.')
+
+    def synthetic_load(self):
+        """Consume actual thread CPU time; waiting to be scheduled does not count."""
+        deadline = time.thread_time_ns() + self.synthetic_load_ns
+        while time.thread_time_ns() < deadline:
+            pass
 
     def filter(self, scan, info):
         received = time.time()  # wall clock, before any work on this scan
@@ -149,7 +169,19 @@ class Pipeline(Node):
 
 
 def main():
-    rclpy.init()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--cpu', type=int, help='Logical CPU for this pipeline and its threads')
+    args, ros_args = parser.parse_known_args()
+    if args.cpu is not None:
+        # New ROS threads inherit this setting. Imports may already have created library
+        # threads, so restrict those too; a thread can exit while we enumerate it.
+        os.sched_setaffinity(0, {args.cpu})
+        for thread in Path('/proc/self/task').iterdir():
+            try:
+                os.sched_setaffinity(int(thread.name), {args.cpu})
+            except ProcessLookupError:
+                pass
+    rclpy.init(args=ros_args)
     node = Pipeline()
     try:
         rclpy.spin(node)

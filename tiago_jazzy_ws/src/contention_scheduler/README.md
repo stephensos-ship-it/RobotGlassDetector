@@ -15,7 +15,57 @@ ros2 run contention_world place_box 6.0 --hallway 1                  # a box ahe
 ```
 
 Choose one pipeline launch at a time. With `robots:=tiago1`, the second robot stays still.
-On Docker, run ROS commands through `mac/tiago.sh shell -c '...'` from the repo root.
+Run these commands in a sourced ROS shell, either natively or directly inside Docker.
+No wrapper script, extra packages, or privileged container is needed for CPU contention.
+
+## CPU contention
+
+By default, the monitor samples per-CPU usage for one real second, chooses the least busy
+logical CPU it is allowed to use, and prints its number. Both pipeline processes and their
+ROS threads are pinned to that CPU for the whole run. Ties choose the lowest CPU number.
+Gazebo and the monitor keep their existing CPU affinity. This does not reserve the CPU;
+other programs can still use it, and the startup sample does not predict future usage.
+On Mac Docker this selects a logical CPU in the Linux VM, not a physical Mac core.
+
+Optional launch settings:
+
+```bash
+ros2 launch contention_scheduler pipelines.launch.py cpu:=2     # same CPU for both robots
+ros2 launch contention_scheduler pipelines.launch.py cpu:=none  # leave affinity unrestricted
+```
+
+`config/demo.yaml` sets `synthetic_load_ms` to **16.0** for both robots. Each pipeline
+busy-loops for that many milliseconds of actual thread CPU time every **20 ms of real
+time**. Waiting to be scheduled does not count toward the budget. The timer uses a steady
+clock, so load continues even when Gazebo slows down or pauses. It runs on the pipeline's
+existing executor, so it can delay scan, map, control, and hazard-service callbacks.
+
+The default requests about 80% of one CPU per robot: together they request more than their
+shared CPU can provide. Lower values reduce demand; 5.0 requests about 25% per robot.
+Set **0.0** to disable synthetic work. Values must be finite and in **[0, 20)**. These are
+requested workloads, not guaranteed usage or CPU weights. Load stays the same regardless
+of hazard status; no priorities, quotas, or hazard-based weight changes are implemented.
+
+To tune a run without changing the installed default, create a ROS parameter file:
+
+```yaml
+/**:
+  ros__parameters:
+    synthetic_load_ms: 5.0
+```
+
+Then pass its path (inside the container when using Docker):
+
+```bash
+ros2 launch contention_scheduler pipelines.launch.py params_file:=/tmp/load.yaml
+```
+
+Settings are read at startup; restart the launch after changing the file. Speed and stop
+distance use the node defaults if omitted. For the original workload without pinning,
+use `synthetic_load_ms: 0.0` in that file together with `cpu:=none`.
+Both `cpu` and `params_file` are also accepted by `contention_world trial.launch.py`.
+
+## CPU monitoring and reaction timing
 
 The monitor prints the pipeline PIDs and updates once per wall-clock second. Example:
 
@@ -23,13 +73,26 @@ The monitor prints the pipeline PIDs and updates once per wall-clock second. Exa
 Total system: 28.40% | tiago1: 0.15% | tiago2: 0.12%
 ```
 
+This example is from the original workload with synthetic load disabled. With both
+pipelines saturating their shared CPU on an eight-CPU system, their readings together
+can approach 12.5%, not 100%, because the display uses total Linux CPU capacity.
+
+The browser header keeps those system-wide readings on the left. On the right it shows
+the selected CPU number, that CPU's total usage (including other programs), and each
+TIAGo pipeline's usage as a percentage of that CPU alone. For example, a saturated shared
+CPU can show about 100% total and 50% per robot on the right. With `cpu:=none`, the right
+panel says `Unrestricted` and leaves its per-robot values blank. Stale samples clear both
+panels. Per-robot readings on the right start after a fully pinned sampling interval, so
+imports before pinning are not attributed to that CPU. Restart the monitor after rebuilding
+and refresh the browser to use this display.
+
 The same readings appear above the browser desktop opened by `mac/tiago.sh up`.
 Alongside each robot's CPU usage, the page shows its `check_hazard` service result:
 `Hazard detected`, `Path clear`, or `Unknown`. The monitor calls both services on
 each CPU update, with a short timeout so an unavailable service does not hold up the
 display. The page clears stale CPU readings and resets hazards to `Unknown` when the
 monitor stops updating. These results describe the latest available map, not sensor
-freshness. CPU allocation is unchanged.
+freshness. Hazard checks do not change CPU allocation.
 
 Each pipeline also times its reaction to an obstacle (`reaction.py`). The clock starts at
 the first laser scan that shows something in the stopping strip after the robot starts
@@ -58,7 +121,7 @@ pipeline's own ROS clock, which is only as current as the last `/clock` message 
 handled, so it can read low when the process is kept waiting for the CPU; the real figure
 has no such lag.
 
-All percentages use the total Linux CPU capacity as their denominator: one fully busy
+The left-hand percentages use total Linux CPU capacity as their denominator: one fully busy
 logical CPU on an eight-CPU system is 12.5%. Total system usage comes from `/proc/stat`;
 each robot's user + kernel CPU time comes from `/proc/PID/stat`, including its threads.
 The robot values measure only their pipeline processes. The system total also includes
@@ -68,9 +131,8 @@ Linux VM. They are not percentages of a Docker CPU quota.
 
 `pipelines.py` contains the single-robot ROS node. `cpu_monitor.py` starts and monitors
 the processes, passes each one's latest reaction to the browser desktop, then stops them
-when interrupted. `config/demo.yaml` sets speed and stop
-distance. Low usage is expected for this small workload; no artificial CPU load is added.
-No priorities, quotas, or allocation policy are set. The old `virtual_cpu.py` and its
+when interrupted. `config/demo.yaml` sets speed, stop distance, and synthetic load.
+The old `virtual_cpu.py` and its
 tests remain as reference code and are not used by the launch.
 
 Each pipeline also provides a `check_hazard` ROS 2 service. With both pipelines running,
@@ -88,15 +150,18 @@ the same stopping strip as the braking controller; it does not check data freshn
 Existing braking continues independently of service calls. The callback has a TODO
 for future CPU allocation; it does not change CPU allocation now.
 
-After updating the package, rebuild it from the repository root on the host, then open
-a new container shell with the updated overlay sourced:
+After updating the checkout, rebuild inside the Docker container (or native Jazzy shell)
+from the workspace directory. The Dockerfile's existing environment is sufficient:
 
 ```bash
-mac/tiago.sh setup --packages-select contention_scheduler
-mac/tiago.sh shell
+cd /ws/tiago_jazzy_ws  # use your workspace path if mounted elsewhere
+source /opt/ros/jazzy/setup.bash
+colcon build --symlink-install --packages-select contention_scheduler contention_world
+source install/setup.bash
 ```
 
 For repeatable trials, follow the [trial instructions](../contention_world/README.md#repeatable-trials);
 the trial launch starts both pipelines and the CPU monitor automatically, so each trial's
-reaction times start fresh. CPU-accounting, hazard-service and reaction-timing checks run
-inside the container with `colcon test --packages-select contention_scheduler`.
+reaction times start fresh. CPU-accounting, CPU-selection, synthetic-load, hazard-service
+and reaction-timing checks run inside the container with
+`colcon test --packages-select contention_scheduler`.

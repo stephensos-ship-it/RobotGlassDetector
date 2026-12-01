@@ -32,13 +32,13 @@ def read_reaction(name):
         return None
 
 
-def publish_usage(system, robots, hazards, reactions):
+def publish_usage(system, robots, hazards, reactions, cpu):
     """Share the latest sample with the browser desktop, replacing it atomically."""
     try:
         temporary = STATUS_FILE.with_suffix('.tmp')
         temporary.write_text(json.dumps({
             'time': time(), 'system': system, 'robots': robots, 'hazards': hazards,
-            'reactions': reactions,
+            'reactions': reactions, 'cpu': cpu,
         }))
         temporary.replace(STATUS_FILE)
     except OSError as error:
@@ -73,6 +73,47 @@ def system_ticks():
     return sum(ticks), ticks[3] + ticks[4]  # idle plus I/O wait
 
 
+def cpu_ticks():
+    """Return total and idle ticks for each logical CPU, excluding guest double-counting."""
+    readings = {}
+    with open('/proc/stat') as stream:
+        for line in stream:
+            fields = line.split()
+            if fields and fields[0].startswith('cpu') and fields[0][3:].isdigit():
+                ticks = [int(value) for value in fields[1:9]]
+                readings[int(fields[0][3:])] = (sum(ticks), ticks[3] + ticks[4])
+    return readings
+
+
+def select_cpu(selection):
+    """Choose once from the CPUs this process may use; 'none' leaves affinity unchanged."""
+    if selection == 'none':
+        return None
+    allowed = os.sched_getaffinity(0)
+    if selection != 'auto':
+        try:
+            cpu = int(selection)
+        except ValueError:
+            raise ValueError('CPU must be auto, none, or a logical CPU number.') from None
+        if cpu not in allowed:
+            raise ValueError(f'CPU {cpu} is unavailable; allowed CPUs: {sorted(allowed)}')
+        return cpu
+
+    before = cpu_ticks()
+    sleep(1)  # Measure recent usage before starting either pipeline.
+    after = cpu_ticks()
+    candidates = allowed & before.keys() & after.keys() & os.sched_getaffinity(0)
+    if not candidates:
+        raise ValueError('No allowed CPUs have usage counters in /proc/stat.')
+
+    def usage(cpu):
+        total = after[cpu][0] - before[cpu][0]
+        idle = after[cpu][1] - before[cpu][1]
+        return 1 - idle / total if total > 0 else 1.0
+
+    return min(candidates, key=lambda cpu: (usage(cpu), cpu))
+
+
 def process_ticks(pid):
     """Read user + kernel CPU time for a process, including its threads."""
     # The process name is parenthesized and may itself contain spaces or ')'.
@@ -88,6 +129,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--robots', default='tiago1 tiago2', help='Space-separated robot names')
     parser.add_argument('--params-file', help='ROS parameter file for each pipeline')
+    parser.add_argument('--cpu', default='auto',
+                        help='Shared pipeline CPU: auto (least busy), none, or a CPU number')
     args = parser.parse_args()
     names = args.robots.split()
     if not names or len(names) != len(set(names)):
@@ -99,13 +142,21 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     processes = {}
     try:
+        try:
+            cpu = select_cpu(args.cpu)
+        except ValueError as error:
+            parser.error(str(error))
+        print('Pipeline CPU: unrestricted' if cpu is None else
+              f'Shared pipeline CPU: {cpu} (fixed for this run)', flush=True)
         for name in names:
             try:
                 reaction_file(name).unlink(missing_ok=True)  # not a previous run's reaction
             except OSError as error:
                 print(f'Could not clear an old reaction for {name}: {error}', file=sys.stderr)
-            command = [
-                sys.executable, '-m', 'contention_scheduler.pipelines',
+            command = [sys.executable, '-m', 'contention_scheduler.pipelines']
+            if cpu is not None:
+                command += ['--cpu', str(cpu)]
+            command += [
                 '--ros-args', '-r', f'__ns:=/{name}', '-p', 'use_sim_time:=true',
                 '-p', f'status_file:={reaction_file(name)}',
             ]
@@ -116,7 +167,10 @@ def main():
 
         print('Actual CPU usage (% of total Linux CPU capacity); robots = pipeline processes.',
               flush=True)
+        pinned_before = cpu is not None and all(
+            os.sched_getaffinity(p.pid) == {cpu} for p in processes.values())
         total_before, idle_before = system_ticks()
+        cpu_before = cpu_ticks().get(cpu) if cpu is not None else None
         before = {name: process_ticks(p.pid) for name, p in processes.items()}
         while True:
             sleep(1)  # wall time, independent of Gazebo's simulation clock
@@ -124,20 +178,41 @@ def main():
                 if process.poll() is not None:
                     print(f'{name} pipeline exited ({process.returncode}).', file=sys.stderr)
                     return 1
+            pinned_current = cpu is not None and all(
+                os.sched_getaffinity(p.pid) == {cpu} for p in processes.values())
             total, idle = system_ticks()
+            cpu_current = cpu_ticks().get(cpu) if cpu is not None else None
             current = {name: process_ticks(p.pid) for name, p in processes.items()}
             elapsed = total - total_before
             if elapsed > 0:
                 system_usage = 100 * (1 - (idle - idle_before) / elapsed)
                 robot_usage = {name: 100 * (current[name] - before[name]) / elapsed
                                for name in names}
+                # Every pipeline thread is pinned, so its process CPU time is all on this
+                # CPU. Use this CPU's elapsed ticks as the denominator for the right panel.
+                selected_cpu = None
+                if cpu is not None:
+                    selected_cpu = {'id': cpu, 'total': None, 'robots': {}}
+                    if cpu_before is not None and cpu_current is not None:
+                        cpu_elapsed = cpu_current[0] - cpu_before[0]
+                        if cpu_elapsed > 0:
+                            selected_cpu['total'] = 100 * (
+                                1 - (cpu_current[1] - cpu_before[1]) / cpu_elapsed)
+                            # The first interval may include imports before main() pins
+                            # the processes. Only attribute fully pinned intervals here.
+                            if pinned_before and pinned_current:
+                                selected_cpu['robots'] = {
+                                    name: 100 * (current[name] - before[name]) / cpu_elapsed
+                                    for name in names}
                 usage = [f'Total system: {system_usage:.2f}%']
                 usage += [f'{name}: {value:.2f}%' for name, value in robot_usage.items()]
                 print(' | '.join(usage), flush=True)
                 hazards = check_hazards(node, clients)
                 publish_usage(system_usage, robot_usage, hazards,
-                              {name: read_reaction(name) for name in names})
+                              {name: read_reaction(name) for name in names}, selected_cpu)
             total_before, idle_before, before = total, idle, current
+            cpu_before = cpu_current
+            pinned_before = pinned_current
     except KeyboardInterrupt:
         pass
     except (FileNotFoundError, ProcessLookupError):

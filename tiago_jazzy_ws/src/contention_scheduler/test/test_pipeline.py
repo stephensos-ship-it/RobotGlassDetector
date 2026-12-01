@@ -2,10 +2,17 @@
 
 import json
 import math
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
 import time
 
 import pytest
 import rclpy
+from rclpy.clock import ClockType
+from rclpy.parameter import Parameter
 from sensor_msgs.msg import LaserScan
 
 from contention_scheduler.pipelines import Pipeline
@@ -23,9 +30,11 @@ def scan_of_wall(node, distance):
 
 
 @pytest.fixture
-def pipeline(tmp_path, monkeypatch):
+def pipeline(tmp_path, monkeypatch, request):
     status_file = tmp_path / 'reaction.json'
-    rclpy.init(args=['--ros-args', '-p', f'status_file:={status_file}'])
+    load_ms = getattr(request, 'param', 0.0)
+    rclpy.init(args=['--ros-args', '-p', f'status_file:={status_file}',
+                     '-p', f'synthetic_load_ms:={load_ms}'])
     node = Pipeline()
     sent = []
     monkeypatch.setattr(node.cmd_vel, 'publish', sent.append)
@@ -41,6 +50,73 @@ def step(node, scan, info):
     node.filter(scan, info)
     node.map()
     node.control()
+
+
+def test_zero_load_creates_no_synthetic_timer(pipeline):
+    node, _, _ = pipeline
+    assert all(timer.clock.clock_type != ClockType.STEADY_TIME for timer in node.timers)
+
+
+@pytest.mark.parametrize('pipeline', [5.0], indirect=True)
+def test_synthetic_load_consumes_cpu_even_with_simulation_paused(pipeline):
+    node, _, _ = pipeline
+    node.set_parameters([Parameter('use_sim_time', value=True)])
+    timer = next(timer for timer in node.timers if timer.clock.clock_type == ClockType.STEADY_TIME)
+    burn = timer.callback
+    consumed = []
+
+    def measure():
+        before = time.thread_time_ns()
+        burn()
+        consumed.append(time.thread_time_ns() - before)
+
+    timer.callback = measure
+    deadline = time.monotonic() + 2.0
+    while not consumed and time.monotonic() < deadline:
+        rclpy.spin_once(node, timeout_sec=0.05)
+    assert consumed and consumed[0] >= 5_000_000
+    assert node.get_clock().now().nanoseconds == 0  # no /clock publisher
+
+
+@pytest.mark.parametrize('load_ms', [-1.0, 20.0])
+def test_invalid_synthetic_load_is_rejected(load_ms):
+    rclpy.init(args=['--ros-args', '-p', f'synthetic_load_ms:={load_ms}'])
+    try:
+        with pytest.raises(ValueError, match='synthetic_load_ms'):
+            Pipeline()
+    finally:
+        rclpy.try_shutdown()
+
+
+def test_pipeline_pins_existing_library_threads_and_ros_threads(tmp_path):
+    cpu = min(os.sched_getaffinity(0))
+    log = tmp_path / 'pipeline.log'
+    with log.open('w') as output:
+        process = subprocess.Popen(
+            [sys.executable, '-m', 'contention_scheduler.pipelines', '--cpu', str(cpu),
+             '--ros-args', '-r', '__ns:=/affinity_test'],
+            stdout=output, stderr=subprocess.STDOUT,
+            env={**os.environ, 'ROS_LOG_DIR': str(tmp_path)},
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            while 'Synthetic load:' not in log.read_text() and time.monotonic() < deadline:
+                assert process.poll() is None, log.read_text()
+                time.sleep(0.05)
+            assert 'Synthetic load:' in log.read_text(), log.read_text()
+            for thread in Path(f'/proc/{process.pid}/task').iterdir():
+                try:
+                    assert os.sched_getaffinity(int(thread.name)) == {cpu}
+                except ProcessLookupError:
+                    pass  # a short-lived library thread finished
+        finally:
+            process.send_signal(signal.SIGINT)
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+    assert process.returncode == 0, log.read_text()
 
 
 def test_pipeline_brakes_and_times_its_reaction(pipeline):

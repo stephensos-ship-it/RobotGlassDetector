@@ -20,7 +20,9 @@ Open the link that `up` and `sim` print. It includes the container's random VNC 
 which keeps other web pages in your browser from connecting to the desktop.
 
 The browser page shows total system CPU usage, each TIAGo pipeline's CPU usage, and
-each robot's hazard service result above the remote desktop. The CPU monitor calls
+each robot's hazard service result on the left above the remote desktop. The right side
+shows the selected pipeline CPU, its total usage, and each robot's usage relative to
+that one CPU. With unrestricted affinity it shows `Unrestricted` instead. The CPU monitor calls
 each robot's `check_hazard` service on every CPU update (about once per second).
 Hazards show `Hazard detected`, `Path clear`, or `Unknown` when a result is unavailable.
 Each row also shows the robot's latest reaction time and stopping distance (see the
