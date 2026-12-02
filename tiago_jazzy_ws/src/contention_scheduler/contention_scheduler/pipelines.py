@@ -53,8 +53,8 @@ class Pipeline(Node):
         self.cmd_vel = self.create_publisher(Twist, 'cmd_vel', 10)
         self.create_subscription(LaserScan, 'scan_raw', self.filter, qos_profile_sensor_data)
         self.create_service(Trigger, 'check_hazard', self.check_hazard)
-        self.create_timer(0.2, self.map)
-        self.create_timer(0.05, self.control)
+        self.create_timer(0.02, self.map)
+        self.create_timer(0.01, self.control)
         if self.synthetic_load_ns:
             # The same executor does this work and the pipeline callbacks. A steady clock
             # keeps CPU demand independent of Gazebo's speed, including when it is paused.

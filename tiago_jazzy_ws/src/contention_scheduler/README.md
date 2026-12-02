@@ -76,7 +76,7 @@ an obstacle is inside the 2 m hazard zone. `cpu_policy:=equal` keeps both weight
 at 100. If both robots have hazards, their weights are equal again. Weights affect
 relative CPU sharing under contention; they are not CPU percentage limits.
 
-The pipeline checks the hazard zone whenever it updates its map (every 0.2 simulated
+The pipeline checks the hazard zone whenever it updates its map (every 0.02 simulated
 seconds), and on `check_hazard` service calls. It writes the weight only when it
 changes and logs the change. Priority covers the entire pipeline, including its
 synthetic work and ROS threads. A failed cgroup setup or weight write fails the run
