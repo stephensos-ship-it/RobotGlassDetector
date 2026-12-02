@@ -12,7 +12,7 @@ usage() {
     '' \
     'Imports pinned sources and applies the bundled port patches.' \
     'The default also resolves Jazzy dependencies and builds a native overlay.' \
-    'Requires the tools listed in docs/ubuntu.md; no containers are used.'
+    'Requires the tools listed in README.md under Ubuntu setup.'
 }
 
 sources_only=false
@@ -30,14 +30,14 @@ cd "${workspace_dir}"
 
 for tool in git python3; do
   if ! command -v "${tool}" >/dev/null 2>&1; then
-    printf 'Missing %s. Install the prerequisites in docs/ubuntu.md.\n' "${tool}" >&2
+    printf 'Missing %s. See Ubuntu setup in README.md.\n' "${tool}" >&2
     exit 1
   fi
 done
 
 if [[ "${sources_only}" == false ]]; then
   if [[ ! -r /opt/ros/jazzy/setup.bash ]]; then
-    printf 'Install ROS 2 Jazzy first; see docs/ubuntu.md.\n' >&2
+    printf 'Install ROS 2 Jazzy first; see Ubuntu setup in README.md.\n' >&2
     exit 1
   fi
   set +o nounset
@@ -45,7 +45,7 @@ if [[ "${sources_only}" == false ]]; then
   set -o nounset
   for tool in rosdep colcon; do
     if ! command -v "${tool}" >/dev/null 2>&1; then
-      printf 'Missing %s. Install the prerequisites in docs/ubuntu.md.\n' "${tool}" >&2
+      printf 'Missing %s. See Ubuntu setup in README.md.\n' "${tool}" >&2
       exit 1
     fi
   done

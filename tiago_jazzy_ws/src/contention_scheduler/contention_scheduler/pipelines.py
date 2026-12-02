@@ -80,14 +80,26 @@ class Pipeline(Node):
                 for x, y in self.points if x < MAP_REACH and abs(y) < MAP_REACH
             }
 
-    def blocks(self, ahead, left):
-        """Is this map cell in the stopping zone, the strip just ahead of the laser?"""
-        return 0.0 < ahead * CELL < self.stop_distance and abs(left * CELL) < HALF_WIDTH
+    def blocks(self, forward_cell, sideways_cell):
+        """Check whether a map cell is inside the stopping zone."""
+        distance_ahead = forward_cell * CELL
+        distance_sideways = abs(sideways_cell * CELL)
+
+        within_stopping_distance = 0.0 < distance_ahead < self.stop_distance
+        within_robot_width = distance_sideways < HALF_WIDTH
+
+        return within_stopping_distance and within_robot_width
 
     def has_hazard(self):
-        # return True if an occupied map cell is inside the stopping strip; braking, the
-        # hazard service and reaction timing all use this same test
-        return any(self.blocks(ahead, left) for ahead, left in self.cells or ())
+        """Check whether an occupied map cell is inside the stopping zone."""
+        if self.cells is None:
+            return False
+
+        for forward_cell, sideways_cell in self.cells:
+            if self.blocks(forward_cell, sideways_cell):
+                return True
+
+        return False
 
     def check_hazard(self, request, response):
         if self.cells is None:

@@ -1,30 +1,26 @@
 # RobotGlassDetector
 
-The TIAGo simulator workspace is in [tiago_jazzy_ws](tiago_jazzy_ws/README.md).
-It targets **native Ubuntu 24.04, ROS 2 Jazzy and Gazebo Harmonic**. No container
-or host-specific development scripts are required.
+This project uses two TIAGo robots in Gazebo to test whether CPU priority improves a
+robot's response to an obstacle. Each robot runs its own pipeline, and both pipelines
+share one logical CPU with added synthetic work to create contention.
 
-Install Jazzy and the build tools using the
-[Ubuntu setup guide](tiago_jazzy_ws/docs/ubuntu.md), then run from this checkout:
+The current setup includes CPU monitoring, hazard checks, reaction-time logging,
+and repeatable hallway trials. Automatic CPU-weight adjustment using cgroups and a
+batch testing suite with combined CSV output are still planned.
+
+## Getting started
+
+- [Ubuntu setup and workspace build](tiago_jazzy_ws/README.md)
+- [Mac setup using Docker](mac/README.md)
+- [Run the hallway trials](tiago_jazzy_ws/src/contention_world/README.md)
+- [Pipeline settings, CPU monitoring, and hazard services](tiago_jazzy_ws/src/contention_scheduler/README.md)
+
+Once the workspace is built and sourced, this starts a trial with an obstacle in
+hallway 1:
 
 ```bash
-cd tiago_jazzy_ws
-./setup.sh --cmake-args -DCMAKE_BUILD_TYPE=Release
-source install/setup.bash
-ros2 launch tiago_gazebo tiago_gazebo.launch.py \
-  is_public_sim:=True navigation:=True moveit:=False tuck_arm:=False
+ros2 launch contention_world trial.launch.py scenario:=obstacle hallway:=1
 ```
 
-`setup.sh` imports pinned upstream sources, applies the included migration
-patches, resolves dependencies with rosdep and builds the workspace. Each machine
-builds its own overlay. The upstream `src/` checkouts and generated build outputs
-are ignored by Git; the tracked manifest, patch bundle, tools and documentation
-are sufficient to reconstruct the simulator on another machine.
-
-Single-robot navigation, sensors and physical obstacle avoidance have passing
-checks. See [remaining issues](tiago_jazzy_ws/docs/remaining-issues.md) for SLAM
-shutdown, multi-robot and broader migration limitations.
-
-The repository's existing license is retained. The simulator integration and
-upstream packages have their own licenses; see
-[simulator attribution](tiago_jazzy_ws/docs/attribution.md).
+Each trial starts the simulation and both pipelines, reports PASS or FAIL, and
+shuts down when finished.
