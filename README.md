@@ -4,9 +4,63 @@ This project uses two TIAGo robots in Gazebo to test whether CPU priority improv
 robot's response to an obstacle. Each robot runs its own pipeline, and both pipelines
 share one logical CPU with added synthetic work to create contention.
 
-The current setup includes CPU monitoring, hazard checks, reaction-time logging,
-and repeatable hallway trials. Automatic CPU-weight adjustment using cgroups and a
-batch testing suite with combined CSV output are still planned.
+The current setup includes cgroup CPU weights, early hazard checks, CPU monitoring,
+reaction-time logging, and repeatable hallway trials. Compare hazard priority with
+equal sharing using `cpu_policy:=hazard` or `cpu_policy:=equal`. A batch testing suite
+with combined CSV output is still planned.
+
+## TLDR
+
+### 1. Build / Rebuild
+
+#### Docker
+
+```bash
+mac/tiago.sh image
+mac/tiago.sh up
+mac/tiago.sh shell
+```
+
+Open the desktop link printed. Inside of the shell:
+
+```bash
+colcon build --symlink-install --packages-select contention_scheduler contention_world
+source install/setup.bash
+```
+
+#### Already-built native Ubuntu/Jazzy workspace:
+
+```bash
+cd /home/andrew/Programming/ROS2/RobotGlassDetector/tiago_jazzy_ws
+source /opt/ros/jazzy/setup.bash
+source install/setup.bash
+colcon build --symlink-install --packages-select contention_scheduler contention_world
+source install/setup.bash
+```
+
+### 2. Choose one CPU for both runs
+
+In the same sourced shell:
+
+```bash
+PIPELINE_CPU=$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')
+```
+
+### 3. Run with equal sharing
+
+```bash
+ros2 launch contention_world trial.launch.py \
+  scenario:=obstacle hallway:=1 \
+  cpu:="$PIPELINE_CPU" cpu_policy:=equal
+```
+
+### 4. Run with hazard priority
+
+```bash
+ros2 launch contention_world trial.launch.py \
+  scenario:=obstacle hallway:=1 \
+  cpu:="$PIPELINE_CPU" cpu_policy:=hazard
+```
 
 ## Getting started
 

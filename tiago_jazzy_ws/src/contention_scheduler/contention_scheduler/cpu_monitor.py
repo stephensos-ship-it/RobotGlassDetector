@@ -16,6 +16,8 @@ from time import sleep, time
 import rclpy
 from std_srvs.srv import Trigger
 
+from contention_scheduler.cpu_groups import create_groups, remove_groups
+
 STATUS_FILE = Path(os.environ.get('TIAGO_CPU_STATUS_FILE', '/tmp/tiago-cpu-usage.json'))
 
 
@@ -131,6 +133,8 @@ def main():
     parser.add_argument('--params-file', help='ROS parameter file for each pipeline')
     parser.add_argument('--cpu', default='auto',
                         help='Shared pipeline CPU: auto (least busy), none, or a CPU number')
+    parser.add_argument('--cpu-policy', default='hazard', choices=['equal', 'hazard'],
+                        help='Equal CPU weights, or boost a robot inside its hazard zone')
     args = parser.parse_args()
     names = args.robots.split()
     if not names or len(names) != len(set(names)):
@@ -141,6 +145,7 @@ def main():
     clients = {name: node.create_client(Trigger, f'/{name}/check_hazard') for name in names}
     signal.signal(signal.SIGTERM, stop)
     processes = {}
+    groups = {}
     try:
         try:
             cpu = select_cpu(args.cpu)
@@ -148,12 +153,20 @@ def main():
             parser.error(str(error))
         print('Pipeline CPU: unrestricted' if cpu is None else
               f'Shared pipeline CPU: {cpu} (fixed for this run)', flush=True)
+        try:
+            groups = create_groups(names)
+        except (OSError, RuntimeError) as error:
+            print(f'Cannot prepare CPU cgroups: {error}. Use pipelines.launch.py on Linux '
+                  'or the cgroup-enabled Mac container; see the package README.', file=sys.stderr)
+            return 1
+        print(f'CPU policy: {args.cpu_policy}', flush=True)
         for name in names:
             try:
                 reaction_file(name).unlink(missing_ok=True)  # not a previous run's reaction
             except OSError as error:
                 print(f'Could not clear an old reaction for {name}: {error}', file=sys.stderr)
-            command = [sys.executable, '-m', 'contention_scheduler.pipelines']
+            command = [sys.executable, '-m', 'contention_scheduler.pipelines',
+                       '--cgroup', str(groups[name]), '--cpu-policy', args.cpu_policy]
             if cpu is not None:
                 command += ['--cpu', str(cpu)]
             command += [
@@ -232,6 +245,10 @@ def main():
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
+        try:
+            remove_groups(groups)
+        except OSError as error:
+            print(f'Could not remove pipeline cgroups: {error}', file=sys.stderr)
         node.destroy_node()
         rclpy.try_shutdown()
     return 0

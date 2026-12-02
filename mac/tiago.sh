@@ -39,11 +39,14 @@ case "${command}" in
     ;;
   up)
     current="$(docker image inspect -f '{{.Id}}' "${image}")"
-    if [[ "$(docker container inspect -f '{{.Image}}' "${container}" 2>/dev/null)" == "${current}" ]]; then
+    if [[ "$(docker container inspect -f '{{.Image}} {{.HostConfig.Privileged}} {{.HostConfig.CgroupnsMode}}' "${container}" 2>/dev/null)" == "${current} true private" ]]; then
       docker start "${container}" >/dev/null
     else
       docker rm -f "${container}" >/dev/null 2>&1 || true
-      docker run -d --init --name "${container}" --shm-size=2g -p 127.0.0.1:6080:6080 \
+      # Writable cgroups are needed inside Docker's Linux VM. Keep the cgroup namespace
+      # private so /sys/fs/cgroup is rooted at this container, not at the VM's root.
+      docker run -d --init --privileged --cgroupns=private --name "${container}" \
+        --shm-size=2g -p 127.0.0.1:6080:6080 \
         -e VNC_PASSWORD="$(openssl rand -hex 4)" -v "${repo_dir}:/ws" "${image}" >/dev/null
     fi
     docker exec "${container}" bash /ws/mac/desktop.sh

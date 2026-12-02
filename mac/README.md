@@ -18,6 +18,12 @@ The first command builds the image, `up` starts the container and prints the des
 link, and `setup` builds the workspace. The build runs one package at a time to keep
 memory use down.
 
+The container runs with `--privileged --cgroupns=private` so it can create writable
+cgroup v2 CPU groups inside Docker's Linux VM. Privileged mode grants the container
+broad access to that VM; the private cgroup namespace roots its cgroup view at the
+container. Use this image for the local experiment. CPU-group setup happens before
+the desktop starts, and a setup failure stops container startup.
+
 Open the desktop link printed by `up`. Use the full link, which includes the
 desktop password.
 
@@ -34,6 +40,11 @@ Then run a trial inside that shell:
 ```bash
 ros2 launch contention_world trial.launch.py scenario:=obstacle hallway:=1
 ```
+
+The default `cpu_policy:=hazard` raises a robot's CPU weight when an obstacle is
+within 2 m; braking still starts at 1 m. Add `cpu_policy:=equal` for the comparison
+with equal CPU weights. Keep the same CPU and workload between runs; see the
+[comparison instructions](../tiago_jazzy_ws/src/contention_scheduler/README.md#cpu-weights-and-comparison).
 
 The trial starts the world, both pipelines, and the CPU monitor. See the
 [trial README](../tiago_jazzy_ws/src/contention_world/README.md) for all three scenarios.
@@ -59,6 +70,16 @@ mac/tiago.sh sim world_name:=empty
 ```
 
 ## After updating the code
+
+For this CPU-weight update, rebuild and recreate the container once:
+
+```bash
+mac/tiago.sh image
+mac/tiago.sh up
+```
+
+`up` replaces the old container if its image or cgroup settings differ. The workspace
+build stays in the checkout. Then rebuild the packages below.
 
 For pipeline or trial changes, open `mac/tiago.sh shell` and rebuild inside it:
 

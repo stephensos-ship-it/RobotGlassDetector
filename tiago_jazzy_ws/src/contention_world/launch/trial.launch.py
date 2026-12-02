@@ -36,6 +36,7 @@ def generate_launch_description():
         DeclareLaunchArgument('gzclient', default_value='True', choices=['True', 'False']),
         DeclareLaunchArgument('cpu', default_value='auto',
                              description='Shared pipeline CPU: auto, none, or a CPU number'),
+        DeclareLaunchArgument('cpu_policy', default_value='hazard', choices=['equal', 'hazard']),
         DeclareLaunchArgument('params_file',
                              default_value=str(pipelines / 'config/demo.yaml'),
                              description='ROS parameter file for both pipelines'),
@@ -51,6 +52,7 @@ def generate_launch_description():
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(pipelines / 'launch/pipelines.launch.py')),
             launch_arguments={'cpu': LaunchConfiguration('cpu'),
+                              'cpu_policy': LaunchConfiguration('cpu_policy'),
                               'params_file': LaunchConfiguration('params_file')}.items(),
         ),
     ])

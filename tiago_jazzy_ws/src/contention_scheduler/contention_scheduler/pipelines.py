@@ -16,6 +16,7 @@ from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import LaserScan
 from std_srvs.srv import Trigger
 
+from contention_scheduler.cpu_groups import HAZARD_WEIGHT, NORMAL_WEIGHT
 from contention_scheduler.reaction import gap_ahead, ReactionTimer
 
 CELL = 0.1         # local map grid size (m)
@@ -27,10 +28,17 @@ LOAD_PERIOD = 0.02  # synthetic work is released every 20 ms of real time
 class Pipeline(Node):
     """Run under a robot namespace, such as /tiago1 or /tiago2."""
 
-    def __init__(self):
+    def __init__(self, cpu_group=None, cpu_policy='hazard'):
         super().__init__('pipeline')
         self.speed = self.declare_parameter('speed', 0.3).value
         self.stop_distance = self.declare_parameter('stop_distance', 1.0).value
+        self.hazard_distance = self.declare_parameter('hazard_distance', 2.0).value
+        if not (math.isfinite(self.stop_distance) and math.isfinite(self.hazard_distance)
+                and 0 < self.stop_distance < self.hazard_distance <= MAP_REACH):
+            raise ValueError('Require 0 < stop_distance < hazard_distance <= 3 m.')
+        self.cpu_weight_file = cpu_group / 'cpu.weight' if cpu_group else None
+        self.hazard_weight = HAZARD_WEIGHT if cpu_policy == 'hazard' else NORMAL_WEIGHT
+        self.cpu_weight = NORMAL_WEIGHT
         load_ms = self.declare_parameter('synthetic_load_ms', 0.0).value
         if not math.isfinite(load_ms) or not 0.0 <= load_ms < LOAD_PERIOD * 1000:
             raise ValueError('synthetic_load_ms must be finite and in [0, 20).')
@@ -53,6 +61,9 @@ class Pipeline(Node):
             self.create_timer(LOAD_PERIOD, self.synthetic_load,
                               clock=Clock(clock_type=ClockType.STEADY_TIME))
         self.get_logger().info(f'Synthetic load: {load_ms:g} ms CPU every 20 ms real time.')
+        self.get_logger().info(
+            f'CPU policy: {cpu_policy if cpu_group else "unmanaged"}; '
+            f'hazard zone {self.hazard_distance:g} m, braking zone {self.stop_distance:g} m.')
 
     def synthetic_load(self):
         """Consume actual thread CPU time; waiting to be scheduled does not count."""
@@ -79,24 +90,26 @@ class Pipeline(Node):
                 (round(x / CELL), round(y / CELL))
                 for x, y in self.points if x < MAP_REACH and abs(y) < MAP_REACH
             }
+            # Apply priority before braking is needed, without waiting for a service call.
+            self.set_cpu_weight(self.has_hazard(self.hazard_distance))
 
-    def blocks(self, forward_cell, sideways_cell):
-        """Check whether a map cell is inside the stopping zone."""
+    def blocks(self, forward_cell, sideways_cell, distance):
+        """Check a map cell against the stopping zone or an explicit lookahead."""
         distance_ahead = forward_cell * CELL
         distance_sideways = abs(sideways_cell * CELL)
 
-        within_stopping_distance = 0.0 < distance_ahead < self.stop_distance
+        within_distance = 0.0 < distance_ahead < distance
         within_robot_width = distance_sideways < HALF_WIDTH
 
-        return within_stopping_distance and within_robot_width
+        return within_distance and within_robot_width
 
-    def has_hazard(self):
-        """Check whether an occupied map cell is inside the stopping zone."""
+    def has_hazard(self, distance):
+        """Check whether an occupied map cell is inside the requested zone."""
         if self.cells is None:
             return False
 
         for forward_cell, sideways_cell in self.cells:
-            if self.blocks(forward_cell, sideways_cell):
+            if self.blocks(forward_cell, sideways_cell, distance):
                 return True
 
         return False
@@ -107,15 +120,25 @@ class Pipeline(Node):
             response.message = 'No scan map available yet'
             return response
 
-        hazard = self.has_hazard()
-        # implement CPU allocation based on the hazard result here
+        hazard = self.has_hazard(self.hazard_distance)
+        self.set_cpu_weight(hazard)
         response.success = True  # message contains the result, complete
         response.message = 'Hazard detected' if hazard else 'Path clear'
         return response
 
+    def set_cpu_weight(self, hazard):
+        """Change only this robot's weight, and only when it changes."""
+        weight = self.hazard_weight if hazard else NORMAL_WEIGHT
+        if self.cpu_weight_file is None or weight == self.cpu_weight:
+            return
+        # Let a failed write stop the pipeline: an unweighted experiment is invalid.
+        self.cpu_weight_file.write_text(str(weight))
+        self.cpu_weight = weight
+        self.get_logger().info(f'CPU weight: {weight} (hazard={hazard}).')
+
     def control(self):
         # Stay still until the first map is available.
-        blocked = self.cells is None or self.has_hazard()
+        blocked = self.cells is None or self.has_hazard(self.stop_distance)
         command = Twist()
         command.linear.x = 0.0 if blocked else self.speed
         self.cmd_vel.publish(command)
@@ -157,7 +180,7 @@ class Pipeline(Node):
         # the first two comparisons only skip points that can't be in the stopping zone.
         obstacle = any(
             x < self.stop_distance + CELL and abs(y) < HALF_WIDTH + CELL
-            and self.blocks(round(x / CELL), round(y / CELL))
+            and self.blocks(round(x / CELL), round(y / CELL), self.stop_distance)
             for x, y in points
         )
         gap = None
@@ -183,7 +206,12 @@ class Pipeline(Node):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--cpu', type=int, help='Logical CPU for this pipeline and its threads')
+    parser.add_argument('--cgroup', type=Path, help='Prepared cgroup v2 directory for this robot')
+    parser.add_argument('--cpu-policy', choices=['equal', 'hazard'], default='hazard')
     args, ros_args = parser.parse_known_args()
+    if args.cgroup is not None:
+        # Moving the process moves all existing threads; future threads inherit the group.
+        (args.cgroup / 'cgroup.procs').write_text(str(os.getpid()))
     if args.cpu is not None:
         # New ROS threads inherit this setting. Imports may already have created library
         # threads, so restrict those too; a thread can exit while we enumerate it.
@@ -194,7 +222,7 @@ def main():
             except ProcessLookupError:
                 pass
     rclpy.init(args=ros_args)
-    node = Pipeline()
+    node = Pipeline(args.cgroup, args.cpu_policy)
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:

@@ -119,6 +119,10 @@ def test_usage_reporting_and_shutdown(
     sleeps = iter([None, KeyboardInterrupt()])
     status_file = tmp_path / 'cpu-usage.json'
     monkeypatch.setattr(cpu_monitor, 'STATUS_FILE', status_file)
+    groups = {name: tmp_path / name for name in ('tiago1', 'tiago2')}
+    monkeypatch.setattr(cpu_monitor, 'create_groups', lambda _: groups)
+    removed = []
+    monkeypatch.setattr(cpu_monitor, 'remove_groups', removed.append)
     stale = tmp_path / 'tiago-reaction-tiago2.json'
     stale.write_text('{"driving": false, "reaction_sim": 9.9}')  # left by an earlier run
     reaction = {'driving': False, 'reaction_sim': 0.2, 'reaction_real': 0.9, 'rest_gap': 0.8}
@@ -176,9 +180,12 @@ def test_usage_reporting_and_shutdown(
     assert sample['cpu'] == expected_cpu
     assert not stale.exists()
     assert f'status_file:={tmp_path}/tiago-reaction-tiago1.json' in commands[0]
-    for command in commands:
+    for name, command in zip(groups, commands):
+        assert command[command.index('--cgroup') + 1] == str(groups[name])
+        assert command[command.index('--cpu-policy') + 1] == 'hazard'
         if cpu is None:
             assert '--cpu' not in command
         else:
             assert command[command.index('--cpu') + 1] == str(cpu)
     assert first.returncode is not None and second.returncode is not None
+    assert removed == [groups]

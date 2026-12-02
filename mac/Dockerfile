@@ -26,6 +26,7 @@ RUN cd /tmp/tiago \
     && rm -rf /tmp/tiago /var/lib/apt/lists/*
 
 ENV DISPLAY=:1 \
+    TIAGO_CGROUP_ROOT=/sys/fs/cgroup \
     LIBGL_ALWAYS_SOFTWARE=1 \
     QT_X11_NO_MITSHM=1
 

@@ -14,6 +14,7 @@ import rclpy
 from rclpy.clock import ClockType
 from rclpy.parameter import Parameter
 from sensor_msgs.msg import LaserScan
+from std_srvs.srv import Trigger
 
 from contention_scheduler.pipelines import Pipeline
 
@@ -55,6 +56,57 @@ def step(node, scan, info):
 def test_zero_load_creates_no_synthetic_timer(pipeline):
     node, _, _ = pipeline
     assert all(timer.clock.clock_type != ClockType.STEADY_TIME for timer in node.timers)
+
+
+def test_priority_precedes_braking_and_restores_when_clear(pipeline, tmp_path):
+    node, sent, _ = pipeline
+    weight_file = tmp_path / 'cpu.weight'
+    weight_file.write_text('100')
+    node.cpu_weight_file = weight_file
+    step(node, scan_of_wall(node, 3.0), {})
+
+    # The early hazard raises priority, but does not start the reaction measurement.
+    step(node, scan_of_wall(node, 1.5), {})
+    assert weight_file.read_text() == '1000'
+    assert sent[-1].linear.x == node.speed
+    assert node.reaction.sighting is None
+    response = node.check_hazard(Trigger.Request(), Trigger.Response())
+    assert response.success and response.message == 'Hazard detected'
+
+    step(node, scan_of_wall(node, 0.8), {})
+    assert sent[-1].linear.x == 0.0
+    assert node.reaction.result['seen_gap'] == pytest.approx(0.8)
+    assert weight_file.read_text() == '1000'
+
+    step(node, scan_of_wall(node, 3.0), {})
+    assert weight_file.read_text() == '100'
+    assert node.check_hazard(None, Trigger.Response()).message == 'Path clear'
+
+
+def test_equal_policy_still_detects_hazards_and_brakes(pipeline, tmp_path):
+    node, sent, _ = pipeline
+    weight_file = tmp_path / 'cpu.weight'
+    weight_file.write_text('100')
+    node.cpu_weight_file = weight_file
+    node.hazard_weight = 100
+    step(node, scan_of_wall(node, 3.0), {})
+    step(node, scan_of_wall(node, 1.5), {})
+    assert node.check_hazard(None, Trigger.Response()).message == 'Hazard detected'
+    assert sent[-1].linear.x == node.speed
+    assert weight_file.read_text() == '100'
+    step(node, scan_of_wall(node, 0.8), {})
+    assert sent[-1].linear.x == 0.0
+    assert node.reaction.result is not None
+    assert weight_file.read_text() == '100'
+
+
+def test_weight_write_failure_is_not_silently_ignored(pipeline, tmp_path):
+    node, _, _ = pipeline
+    node.cpu_weight_file = tmp_path / 'missing' / 'cpu.weight'
+    node.cells = {(15, 0)}
+    with pytest.raises(OSError):
+        node.check_hazard(None, Trigger.Response())
+    assert node.cpu_weight == 100
 
 
 @pytest.mark.parametrize('pipeline', [5.0], indirect=True)
