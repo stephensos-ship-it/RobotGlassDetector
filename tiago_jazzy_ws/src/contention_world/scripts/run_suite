@@ -1,0 +1,514 @@
+#!/usr/bin/env python3
+"""Run a batch of hallway trials and save one row of results per trial.
+
+  ros2 run contention_world run_suite                     equal vs hazard, both hallways, 5 repeats
+  ros2 run contention_world run_suite --repeats 1         a quick check: 4 trials
+  ros2 run contention_world run_suite --loads 0 8 16      also vary the synthetic CPU load
+  ros2 run contention_world run_suite --bag               also record the main topics per trial
+
+Each trial is a fresh trial.launch.py run, without the Gazebo window unless --gui is given.
+While it runs, this script follows the trial's status and each robot's true position, and
+samples the CPU monitor's readings. When it ends, the script reads the reaction the
+robot's pipeline recorded and adds a row to trials.csv. A trial whose robot controllers
+fail to start in the simulation is run again (--retries). At the end it writes
+summary.csv with averages for each variant. Results go to results/suite-<date>-<time>/
+in the repository unless --out says otherwise.
+"""
+
+import argparse
+import csv
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import signal
+import statistics
+import subprocess
+import sys
+import threading
+import time
+
+BOX_X = 6.0      # where run_trial puts the box along the hallway by default (m)
+BOX_HALF = 0.2   # the boxes are 0.4 m cubes (worlds/hallway.sdf)
+LASER_X = 0.252  # TIAGo's base laser sits this far ahead of the base's centre (m)
+STATUS_FILE = Path(os.environ.get('TIAGO_CPU_STATUS_FILE', '/tmp/tiago-cpu-usage.json'))
+ROBOTS = ('tiago1', 'tiago2')
+STARTUP_FAILURE = 'Failed to activate controller'  # a controller spawner's error in the log
+FIELDS = [
+    'trial', 'repeat', 'scenario', 'hallway', 'policy', 'load_ms', 'cpu', 'result',
+    'attempts', 'reaction_sim_ms', 'reaction_real_ms', 'delivery_real_ms', 'seen_gap_m',
+    'rest_gap_m', 'true_gap_m', 'real_time_factor', 'cpu_system_pct', 'cpu_robot_pct',
+    'cpu_other_pct', 'core_total_pct', 'core_robot_pct', 'core_other_pct', 'wall_s', 'log',
+]
+
+
+def variants(scenarios, hallways, loads, policies, repeats):
+    """Every trial, in run order. Policies alternate from one trial to the next, so slow
+    changes in the machine (heat, background work) affect each policy alike."""
+    order = []
+    for repeat in range(1, repeats + 1):
+        for scenario in scenarios:
+            # A clear trial has no box, so the hallway choice makes no difference.
+            for hallway in (hallways[:1] if scenario == 'clear' else hallways):
+                for load in loads:
+                    for policy in policies:
+                        order.append({'repeat': repeat, 'scenario': scenario,
+                                      'hallway': hallway, 'load_ms': load, 'policy': policy})
+    return order
+
+
+class TrialRecord:
+    """What one trial reported while it ran. Fed from ROS callbacks and the status file."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.sim = None       # latest simulated time (s), from the true-position messages
+        self.running = None   # (wall, sim) when the trial let the robots go
+        self.finished = None  # (wall, sim) when it reported PASS or FAIL
+        self.result = None
+        self.x = {}           # each robot's latest true position along the hallway (m)
+        self.samples = []     # CPU monitor samples covering only time the robots drove
+        self.last_sample = None
+
+    def clock(self, sim):
+        with self.lock:
+            self.sim = sim
+
+    def status(self, text, wall):
+        with self.lock:
+            if text.startswith('RUNNING') and self.running is None:
+                self.running = (wall, self.sim)
+            if text.startswith(('PASS', 'FAIL')) and self.result is None:
+                self.result = text
+                self.finished = (wall, self.sim)
+
+    def position(self, name, x):
+        with self.lock:
+            self.x[name] = x
+
+    def sample(self, sample):
+        """Keep each monitor sample once, and only if its last second of readings falls
+        between the robots being let go and the result."""
+        with self.lock:
+            stamp = sample.get('time')
+            if (self.running is None or stamp is None or stamp == self.last_sample
+                    or stamp - 1 < self.running[0]
+                    or (self.finished is not None and stamp > self.finished[0])):
+                return
+            self.last_sample = stamp
+            self.samples.append(sample)
+
+    def real_time_factor(self):
+        """Simulated seconds per real second while the robots were driving."""
+        if self.running is None or self.finished is None or None in (*self.running,
+                                                                       *self.finished):
+            return None
+        wall = self.finished[0] - self.running[0]
+        return (self.finished[1] - self.running[1]) / wall if wall > 0 else None
+
+
+def mean(values):
+    values = [value for value in values if value is not None]
+    return statistics.fmean(values) if values else None
+
+
+def cpu_means(samples, robot, other):
+    """Average CPU readings: as a share of the whole machine (cpu_*), and as a share of
+    the one core the pipelines are pinned to (core_*)."""
+    machine = [sample.get('robots') or {} for sample in samples]
+    core = [sample.get('cpu') or {} for sample in samples]
+    return {
+        'cpu_system_pct': mean(sample.get('system') for sample in samples),
+        'cpu_robot_pct': mean(item.get(robot) for item in machine),
+        'cpu_other_pct': mean(item.get(other) for item in machine),
+        'core_total_pct': mean(item.get('total') for item in core),
+        'core_robot_pct': mean((item.get('robots') or {}).get(robot) for item in core),
+        'core_other_pct': mean((item.get('robots') or {}).get(other) for item in core),
+    }
+
+
+def make_row(number, variant, record, reaction, cpu, exit_code, attempts, wall_s, log):
+    """One CSV row. The robot is the one whose hallway gets the box."""
+    robot = f"tiago{variant['hallway']}"
+    other = next(name for name in ROBOTS if name != robot)
+    reaction = reaction or {}
+
+    def ms(key):
+        value = reaction.get(key)
+        return None if value is None else 1000 * value
+
+    result = record.result
+    if result is None:
+        result = 'FAIL: no result (timed out or stopped)' if exit_code is None else (
+            f'FAIL: launch ended with code {exit_code} before the trial reported')
+    true_gap = None
+    if variant['scenario'] == 'obstacle' and robot in record.x:
+        true_gap = (BOX_X - BOX_HALF) - (record.x[robot] + LASER_X)
+    core_ids = {(sample.get('cpu') or {}).get('id') for sample in record.samples} - {None}
+    row = {
+        'trial': number, **variant,
+        'cpu': ','.join(str(core) for core in sorted(core_ids)) or cpu,
+        'result': result, 'attempts': attempts,
+        'reaction_sim_ms': ms('reaction_sim'), 'reaction_real_ms': ms('reaction_real'),
+        'delivery_real_ms': ms('delivery_real'),
+        'seen_gap_m': reaction.get('seen_gap'), 'rest_gap_m': reaction.get('rest_gap'),
+        'true_gap_m': true_gap, 'real_time_factor': record.real_time_factor(),
+        **cpu_means(record.samples, robot, other),
+        'wall_s': wall_s, 'log': log,
+    }
+    return {key: round(value, 4) if isinstance(value, float) else value
+            for key, value in row.items()}
+
+
+def startup_failed(log_text, result):
+    """Did the simulation fail to start, as opposed to the trial itself failing? Such a
+    trial says nothing about the policy, so it is run again."""
+    result = result or ''
+    if result.startswith('PASS'):
+        return False
+    return STARTUP_FAILURE in log_text or result.startswith('FAIL: startup timeout')
+
+
+def summarize(rows):
+    """Per variant (scenario, load and policy, pooled over hallways and repeats): how many
+    trials passed, and averages over the passed ones."""
+    groups = {}
+    for row in rows:
+        groups.setdefault((row['scenario'], row['load_ms'], row['policy']), []).append(row)
+    summary = []
+    for (scenario, load, policy), group in groups.items():
+        passed = [row for row in group if str(row['result']).startswith('PASS')]
+
+        def numbers(key):
+            return [row[key] for row in passed if row[key] not in (None, '')]
+        real = numbers('reaction_real_ms')
+        summary.append({
+            'scenario': scenario, 'load_ms': load, 'policy': policy, 'trials': len(group),
+            'passed': len(passed),
+            'reaction_real_ms_mean': mean(real),
+            'reaction_real_ms_median': statistics.median(real) if real else None,
+            'reaction_sim_ms_mean': mean(numbers('reaction_sim_ms')),
+            'rest_gap_m_mean': mean(numbers('rest_gap_m')),
+            'true_gap_m_mean': mean(numbers('true_gap_m')),
+            'real_time_factor_mean': mean(numbers('real_time_factor')),
+            'core_robot_pct_mean': mean(numbers('core_robot_pct')),
+        })
+    return [{key: round(value, 4) if isinstance(value, float) else value
+             for key, value in row.items()} for row in summary]
+
+
+def write_params(defaults, load_ms, folder):
+    """A copy of the pipelines' parameter file with a different synthetic load."""
+    import yaml
+    params = yaml.safe_load(Path(defaults).read_text())
+    params['/**']['ros__parameters']['synthetic_load_ms'] = float(load_ms)
+    path = Path(folder) / f'params-load-{load_ms:g}ms.yaml'
+    path.write_text(yaml.safe_dump(params, sort_keys=False))
+    return path
+
+
+def repository_root(start=None):
+    """The checkout this runs from (the container mounts it at /ws), for results and the
+    commit; the current folder if there is none."""
+    start = Path(start or Path.cwd()).resolve()
+    for folder in (start, *start.parents, Path('/ws')):
+        if (folder / '.git').exists():
+            return folder
+    return start
+
+
+def git_commit(root):
+    """The repository's commit and whether it had uncommitted changes, for the run record."""
+    try:
+        commit = subprocess.run(['git', '-C', str(root), 'rev-parse', '--short', 'HEAD'],
+                                capture_output=True, text=True, check=True).stdout.strip()
+        dirty = subprocess.run(['git', '-C', str(root), 'status', '--porcelain'],
+                               capture_output=True, text=True, check=True).stdout.strip()
+        return commit, bool(dirty)
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    # No git in the container: read the checked-out commit directly.
+    try:
+        head = (Path(root) / '.git/HEAD').read_text().strip()
+        if not head.startswith('ref: '):
+            return head[:7], None
+        ref = head[5:]
+        path = Path(root) / '.git' / ref
+        if path.exists():
+            return path.read_text().strip()[:7], None
+        for line in (Path(root) / '.git/packed-refs').read_text().splitlines():
+            if line.endswith(' ' + ref):
+                return line.split()[0][:7], None
+    except OSError:
+        pass
+    return None, None
+
+
+def read_json(path):
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def reaction_file(name):
+    return STATUS_FILE.with_name(f'tiago-reaction-{name}.json')
+
+
+def listener(record_holder):
+    """A ROS node that feeds whichever TrialRecord is current. Imported late so the
+    pure functions above can be tested without ROS. Simulated time comes from the true
+    position messages' timestamps (100 Hz), which is far less work than /clock."""
+    from nav_msgs.msg import Odometry
+    from rclpy.node import Node
+    from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
+    from std_msgs.msg import String
+
+    node = Node('trial_suite')
+
+    def odometry(msg, name):
+        record = record_holder[0]
+        record.clock(msg.header.stamp.sec + msg.header.stamp.nanosec / 1e9)
+        record.position(name, msg.pose.pose.position.x)
+
+    node.create_subscription(
+        String, '/trial/status', lambda msg: record_holder[0].status(msg.data, time.time()),
+        QoSProfile(depth=10, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+    for name in ROBOTS:
+        node.create_subscription(Odometry, f'/{name}/ground_truth_odom',
+                                 lambda msg, name=name: odometry(msg, name),
+                                 qos_profile_sensor_data)
+    return node
+
+
+def stop(process, grace=30):
+    """End a launch or recording like Ctrl-C would, escalating if it doesn't stop, then
+    kill anything it left behind in its process group. Returns True if something was."""
+    previous = signal.signal(signal.SIGINT, signal.SIG_IGN)  # a second Ctrl-C can't cut this short
+    try:
+        for signum, wait in ((signal.SIGINT, grace), (signal.SIGTERM, 10), (signal.SIGKILL, 5)):
+            if process.poll() is not None:
+                break
+            try:
+                os.killpg(process.pid, signum)
+                process.wait(timeout=wait)
+            except ProcessLookupError:
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        try:
+            os.killpg(process.pid, 0)  # is any of its group still alive?
+        except ProcessLookupError:
+            return False
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return False
+        return True
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
+def run_trial(variant, args, params, folder, number, attempt, record):
+    """Launch one trial and follow it until it ends. Returns the launch's exit code (None
+    if it had to be stopped) and the log's file name."""
+    for name in ROBOTS:  # never read a previous trial's reaction by mistake
+        reaction_file(name).unlink(missing_ok=True)
+    STATUS_FILE.unlink(missing_ok=True)
+    stem = (f"trial-{number:03d}-{variant['scenario']}-h{variant['hallway']}-"
+            f"{variant['policy']}-load{variant['load_ms']:g}"
+            + (f'-attempt{attempt}' if attempt > 1 else ''))
+    command = ['ros2', 'launch', 'contention_world', 'trial.launch.py',
+               f"scenario:={variant['scenario']}", f"hallway:={variant['hallway']}",
+               f"cpu_policy:={variant['policy']}", f'cpu:={args.cpu}',
+               f'params_file:={params}', f"gzclient:={'True' if args.gui else 'False'}"]
+    bag = None
+    exit_code = None
+    with open(folder / f'{stem}.log', 'w') as log:
+        log.write(' '.join(command) + '\n')
+        log.flush()
+        try:
+            launch = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT,
+                                      start_new_session=True)
+            try:
+                if args.bag:
+                    topics = ['/trial/status'] + [
+                        f'/{name}/{topic}' for name in ROBOTS
+                        for topic in ('scan_raw', 'cmd_vel', 'ground_truth_odom')]
+                    bag = subprocess.Popen(
+                        ['ros2', 'bag', 'record', '-o', str(folder / stem), *topics],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT,
+                        start_new_session=True)
+                deadline = time.monotonic() + args.timeout
+                while launch.poll() is None and time.monotonic() < deadline:
+                    sample = read_json(STATUS_FILE)
+                    if sample:
+                        record.sample(sample)
+                    time.sleep(0.5)
+                if launch.poll() is None:
+                    log.write('\nrun_suite: trial timed out; stopping it.\n')
+                else:
+                    exit_code = launch.returncode
+            finally:
+                if stop(launch):
+                    log.write('\nrun_suite: killed processes the launch left behind.\n')
+        finally:
+            if bag is not None:
+                stop(bag, grace=15)
+    return exit_code, f'{stem}.log'
+
+
+def interrupt(signum, frame):
+    raise KeyboardInterrupt
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--policies', nargs='+', default=['equal', 'hazard'],
+                        choices=['equal', 'hazard'])
+    parser.add_argument('--hallways', nargs='+', type=int, default=[1, 2], choices=[1, 2])
+    parser.add_argument('--scenarios', nargs='+', default=['obstacle'],
+                        choices=['obstacle', 'clear'])
+    parser.add_argument('--loads', nargs='+', type=float,
+                        help='synthetic CPU load per robot, ms of work per 20 ms '
+                             '(default: the value in the pipelines\' parameter file)')
+    parser.add_argument('--repeats', type=int, default=5)
+    parser.add_argument('--cpu', default=None,
+                        help='CPU the pipelines share, the same for every trial '
+                             '(default: the lowest-numbered CPU available; "none" for no pinning)')
+    parser.add_argument('--retries', type=int, default=2,
+                        help='times to rerun a trial whose robot controllers failed to start '
+                             '(default 2)')
+    parser.add_argument('--timeout', type=float, default=900,
+                        help='real seconds before a trial is stopped (default 900)')
+    parser.add_argument('--pause', type=float, default=5,
+                        help='real seconds to wait between trials (default 5)')
+    parser.add_argument('--gui', action='store_true', help='show the Gazebo window')
+    parser.add_argument('--bag', action='store_true',
+                        help='also record scans, commands, true positions and status per trial')
+    parser.add_argument('--out', type=Path, help='results folder (default: results/suite-<time>)')
+    args = parser.parse_args()
+    if args.repeats < 1 or args.retries < 0:
+        parser.error('--repeats must be at least 1 and --retries at least 0')
+    if args.loads and any(not 0 <= load < 20 for load in args.loads):
+        parser.error('each load must be at least 0 and less than 20 ms')
+
+    from ament_index_python.packages import get_package_share_directory
+    defaults = Path(get_package_share_directory('contention_scheduler')) / 'config/demo.yaml'
+    if args.loads is None:
+        import yaml
+        args.loads = [float(yaml.safe_load(defaults.read_text())['/**']['ros__parameters']
+                            ['synthetic_load_ms'])]
+    if args.cpu is None:
+        args.cpu = str(min(os.sched_getaffinity(0)))  # as in the repository README
+    root = repository_root()
+    folder = args.out or root / 'results' / f"suite-{datetime.now():%Y%m%d-%H%M%S}"
+    folder.mkdir(parents=True, exist_ok=False)
+
+    plan = variants(args.scenarios, args.hallways, args.loads, args.policies, args.repeats)
+    params = {load: write_params(defaults, load, folder) for load in args.loads}
+    commit, dirty = git_commit(root)
+    run = {'started': datetime.now().isoformat(timespec='seconds'), 'commit': commit,
+           'uncommitted_changes': dirty, 'trials': len(plan), 'command': sys.argv,
+           **{key: (str(value) if isinstance(value, Path) else value)
+              for key, value in vars(args).items()}}
+    (folder / 'run.json').write_text(json.dumps(run, indent=2) + '\n')
+    print(f'{len(plan)} trials, pipelines sharing CPU {args.cpu}; results in {folder}',
+          flush=True)
+
+    import rclpy
+    from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
+    from rclpy.signals import SignalHandlerOptions
+    # The suite handles signals itself: Ctrl-C, and a closed terminal, stop it cleanly.
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, interrupt)
+    holder = [TrialRecord()]
+    node = listener(holder)
+    executor = SingleThreadedExecutor()
+    executor.add_node(node)
+
+    def spin():
+        try:
+            executor.spin()
+        except ExternalShutdownException:
+            pass
+    spinner = threading.Thread(target=spin, daemon=True)
+    spinner.start()
+
+    rows = []
+    try:
+        with open(folder / 'trials.csv', 'w', newline='') as stream:
+            writer = csv.DictWriter(stream, fieldnames=FIELDS)
+            writer.writeheader()
+            for number, variant in enumerate(plan, start=1):
+                started = time.monotonic()
+                for attempt in range(1, args.retries + 2):
+                    if number > 1 or attempt > 1:
+                        time.sleep(args.pause)
+                    holder[0] = record = TrialRecord()
+                    exit_code, log = run_trial(variant, args, params[variant['load_ms']],
+                                               folder, number, attempt, record)
+                    text = (folder / log).read_text(errors='replace')
+                    if attempt > args.retries or not startup_failed(text, record.result):
+                        break
+                    print(f'[{number}/{len(plan)}] the simulation failed to start its robot '
+                          f'controllers; running the trial again', flush=True)
+                robot = f"tiago{variant['hallway']}"
+                reaction = (read_json(reaction_file(robot))
+                            if variant['scenario'] == 'obstacle' else None)
+                row = make_row(number, variant, record, reaction, args.cpu, exit_code, attempt,
+                               round(time.monotonic() - started, 1), log)
+                writer.writerow(row)
+                stream.flush()
+                rows.append(row)
+                print(describe(number, len(plan), row), flush=True)
+    except KeyboardInterrupt:
+        print('Stopped; keeping the trials that finished.', flush=True)
+    finally:
+        executor.shutdown(timeout_sec=5)
+        spinner.join(timeout=5)  # stop listening before ROS shuts down underneath it
+        node.destroy_node()
+        rclpy.try_shutdown()
+        summary = summarize(rows)
+        if summary:
+            with open(folder / 'summary.csv', 'w', newline='') as stream:
+                writer = csv.DictWriter(stream, fieldnames=list(summary[0]))
+                writer.writeheader()
+                writer.writerows(summary)
+            print('\nAverages over the passed trials of each variant (reaction from the first '
+                  'scan showing the box to the stop command):')
+            for item in summary:
+                print(f"  {item['scenario']}, load {item['load_ms']:g} ms, {item['policy']}: "
+                      f"{item['passed']}/{item['trials']} passed, reaction "
+                      f"{fmt(item['reaction_real_ms_mean'], 'ms real')} "
+                      f"({fmt(item['reaction_sim_ms_mean'], 'ms sim')}), stopped "
+                      f"{fmt(item['rest_gap_m_mean'], 'm', 2)} from the box")
+        print(f'Results: {folder}', flush=True)
+    return 0 if rows and all(str(row['result']).startswith('PASS') for row in rows) else 1
+
+
+def fmt(value, unit, digits=0):
+    return 'n/a' if value is None else f'{value:.{digits}f} {unit}'
+
+
+def describe(number, total, row):
+    text = (f"[{number}/{total}] {row['scenario']} hallway {row['hallway']}, {row['policy']}, "
+            f"load {row['load_ms']:g} ms: {str(row['result']).split(':')[0]}")
+    if row['attempts'] > 1:
+        text += f" (attempt {row['attempts']})"
+    if row['reaction_real_ms'] is not None:
+        text += (f", reaction {row['reaction_real_ms']:.0f} ms real "
+                 f"({row['reaction_sim_ms']:.0f} ms sim)")
+    if row['rest_gap_m'] is not None:
+        text += f", stopped {row['rest_gap_m']:.2f} m from the box"
+        if row['true_gap_m'] is not None:
+            text += f" (true {row['true_gap_m']:.2f} m)"
+    if row['real_time_factor'] is not None:
+        text += f", sim at {row['real_time_factor']:.2f}x real time"
+    return text
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -57,6 +57,46 @@ while each pipeline records its own
 `BOX_PLACED` means Gazebo acknowledged the placement request; it is not an exact
 timestamp of when the box appeared.
 
+## Batches of trials
+
+`run_suite` runs many trials in a row and saves the results. By default it compares
+the two CPU policies with the box in each hallway, five times each (20 trials):
+
+```bash
+ros2 run contention_world run_suite                 # equal vs hazard, both hallways, 5 repeats
+ros2 run contention_world run_suite --repeats 1     # a quick check: 4 trials
+ros2 run contention_world run_suite --loads 0 8 16  # also vary the synthetic load (ms per 20 ms)
+```
+
+Other options: `--policies`, `--hallways`, `--scenarios obstacle clear`, `--cpu`, `--gui`
+to show Gazebo, and `--bag` to also record each trial's scans, commands, true positions
+and status. Run `ros2 run contention_world run_suite --help` for the full list. Policies
+alternate from one trial to the next, so slow changes in the machine affect both alike.
+Every trial pins the pipelines to the same CPU: the lowest-numbered one available,
+unless `--cpu` names another.
+
+Results go to `results/suite-<date>-<time>/` at the repository root (Git ignores it;
+on a Mac it appears in the checkout on the host):
+
+- `trials.csv`: one row per trial. It holds the settings, PASS or FAIL, the robot's
+  reaction time in simulated and real milliseconds, its stopping distance as the pipeline
+  measured it and as Gazebo's true position gives it, how fast the simulation ran
+  relative to real time, and average CPU use while the robots drove, of the whole
+  machine (`cpu_*`) and of the shared core (`core_*`).
+- `summary.csv`: for each scenario, load and policy, how many trials passed and averages
+  over the passed ones. The same is printed at the end.
+- one log per trial, `run.json` with the settings and Git commit, and the parameter
+  file used for each load.
+
+Sometimes, especially on a loaded Mac, the simulation fails to start a robot's
+controllers (`Failed to activate controller` in the log), so that robot never moves.
+That says nothing about the CPU policy, so the suite runs such a trial again, up to
+`--retries` times (default 2), keeping every attempt's log; `attempts` in `trials.csv`
+shows how many it took. Any other failure is a result and is not retried.
+
+Ctrl-C stops the current trial and keeps the ones that finished. Each trial still takes
+a few minutes on a Mac; run the final batches on a Linux machine.
+
 ## Manual runs
 
 To open the two-robot world without the trial runner:
@@ -94,4 +134,5 @@ colcon test --packages-select contention_world
 colcon test-result --verbose
 ```
 
-These check the world layout, box placement settings, and trial behavior.
+These check the world layout, box placement settings, trial behavior, and the suite's
+run order, results rows and summary.

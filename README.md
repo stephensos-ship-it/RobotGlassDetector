@@ -6,8 +6,8 @@ share one logical CPU with added synthetic work to create contention.
 
 The current setup includes cgroup CPU weights, early hazard checks, CPU monitoring,
 reaction-time logging, and repeatable hallway trials. Compare hazard priority with
-equal sharing using `cpu_policy:=hazard` or `cpu_policy:=equal`. A batch testing suite
-with combined CSV output is still planned.
+equal sharing using `cpu_policy:=hazard` or `cpu_policy:=equal`, one trial at a time or
+in a batch with `run_suite`, which saves every trial's results to CSV.
 
 ## TLDR
 
@@ -61,6 +61,15 @@ ros2 launch contention_world trial.launch.py \
   scenario:=obstacle hallway:=1 \
   cpu:="$PIPELINE_CPU" cpu_policy:=hazard
 ```
+
+### 5. Or run both policies many times and save the results
+
+```bash
+ros2 run contention_world run_suite --cpu "$PIPELINE_CPU"
+```
+
+This runs 20 trials and writes CSV files to `results/`; see
+[batches of trials](tiago_jazzy_ws/src/contention_world/README.md#batches-of-trials).
 
 ## Getting started
 

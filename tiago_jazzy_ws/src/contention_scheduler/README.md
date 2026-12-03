@@ -93,8 +93,9 @@ Replace `2` with an available CPU and use the same CPU, parameters, and scenario
 for both runs. `cpu_policy` also works with `pipelines.launch.py`. Keep the default
 synthetic load and shared CPU for this comparison. With little CPU contention,
 priority may make little difference. Compare repeated runs, especially the real
-reaction time; the simulator can introduce variation of its own. This adds no
-CSV collection or new trial machinery.
+reaction time; the simulator can introduce variation of its own. To run the
+comparison many times and save the results as CSV, use
+[`run_suite`](../contention_world/README.md#batches-of-trials).
 
 Reaction timing still starts at the first scan showing an obstacle inside the
 **1 m braking zone**, not the earlier priority zone. The interval spent approaching
