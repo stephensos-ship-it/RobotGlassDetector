@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Draw charts from run_suite's results.
+
+  ros2 run contention_world plot_suite results/suite-20261203-035147
+  ros2 run contention_world plot_suite results/suite-A results/suite-B    pool several runs
+
+Writes into the first folder:
+  charts.png     reaction time, distance driven while reacting, pass rate, and the other
+                 robot's share of the shared core, each against the synthetic load, one
+                 line per CPU policy (average, with bars of one standard deviation). One
+                 row of charts per box distance and speed.
+  histogram.png  how often each simulated reaction time occurred, per policy. The
+                 controller runs every 10 ms, so the times should fall in steps.
+"""
+
+import csv
+from pathlib import Path
+import statistics
+import sys
+
+NUMBERS = ('box_ahead_m', 'speed_mps', 'load_ms', 'reaction_sim_ms', 'reaction_real_ms',
+           'reaction_distance_m', 'core_other_pct')
+
+
+def read_rows(folders):
+    """trials.csv from each folder, with numbers as floats and blanks as None."""
+    rows = []
+    for folder in folders:
+        with open(Path(folder) / 'trials.csv', newline='') as stream:
+            for row in csv.DictReader(stream):
+                for key in NUMBERS:
+                    row[key] = float(row[key]) if row.get(key) not in (None, '') else None
+                rows.append(row)
+    return [row for row in rows if row['scenario'] == 'obstacle']
+
+
+def series(rows, value):
+    """For each policy, sorted by load: (load, average, standard deviation, trials).
+    `value` turns a row into the number to average, or None to leave the row out."""
+    points = {}
+    for row in rows:
+        number = value(row)
+        if number is not None:
+            points.setdefault(row['policy'], {}).setdefault(row['load_ms'], []).append(number)
+    return {policy: [(load, statistics.fmean(values),
+                      statistics.stdev(values) if len(values) > 1 else 0.0, len(values))
+                     for load, values in sorted(by_load.items())]
+            for policy, by_load in sorted(points.items())}
+
+
+def passed(row):
+    return 100.0 if row['result'].startswith('PASS') else 0.0
+
+
+def scaled(key, factor):
+    return lambda row: None if row[key] is None else row[key] * factor
+
+
+CHARTS = [  # (title, y-axis label, value)
+    ('Reaction time (real)', 'ms', scaled('reaction_real_ms', 1)),
+    ('Distance driven while reacting', 'cm', scaled('reaction_distance_m', 100)),
+    ('Trials passed', '%', passed),
+    ("Other robot's share of the core", '%', scaled('core_other_pct', 1)),
+]
+
+
+def draw(rows, folder):
+    import matplotlib
+    matplotlib.use('Agg')
+    from matplotlib import pyplot
+
+    conditions = sorted({(row['box_ahead_m'], row['speed_mps']) for row in rows})
+    figure, axes = pyplot.subplots(len(conditions), len(CHARTS), squeeze=False,
+                                   figsize=(4.2 * len(CHARTS), 3.4 * len(conditions)))
+    for line, (box, speed) in enumerate(conditions):
+        subset = [row for row in rows if (row['box_ahead_m'], row['speed_mps']) == (box, speed)]
+        for column, (title, unit, value) in enumerate(CHARTS):
+            axis = axes[line][column]
+            for policy, points in series(subset, value).items():
+                loads, averages, spreads, _ = zip(*points)
+                axis.errorbar(loads, averages, yerr=spreads, marker='o', capsize=4, label=policy)
+            axis.set_title(f'{title}\nbox {box:g} m ahead, {speed:g} m/s', fontsize=10)
+            axis.set_xlabel('synthetic load per robot (ms per 20 ms)')
+            axis.set_ylabel(unit)
+            axis.set_ylim(0, 105 if unit == '%' else None)  # from zero, so gaps aren't exaggerated
+            axis.grid(alpha=0.3)
+            if column == 0:
+                axis.legend(title='CPU policy')
+    figure.tight_layout()
+    figure.savefig(Path(folder) / 'charts.png', dpi=120)
+
+    figure, axis = pyplot.subplots(figsize=(6, 3.6))
+    for policy in sorted({row['policy'] for row in rows}):
+        times = [row['reaction_sim_ms'] for row in rows
+                 if row['policy'] == policy and row['reaction_sim_ms'] is not None]
+        if times:
+            axis.hist(times, bins=range(0, int(max(times)) + 11, 5), alpha=0.6, label=policy)
+    axis.set_title('Reaction times (simulated)')
+    axis.set_xlabel('ms')
+    axis.set_ylabel('trials')
+    axis.legend(title='CPU policy')
+    figure.tight_layout()
+    figure.savefig(Path(folder) / 'histogram.png', dpi=120)
+
+
+def main():
+    if len(sys.argv) < 2:
+        sys.exit(__doc__)
+    rows = read_rows(sys.argv[1:])
+    if not rows:
+        sys.exit('No obstacle trials to chart.')
+    try:
+        draw(rows, sys.argv[1])
+    except ImportError:
+        sys.exit('Charts need matplotlib (python3-matplotlib); the CSV files have the results.')
+    print(f'Charts: {Path(sys.argv[1]) / "charts.png"} and histogram.png')
+
+
+if __name__ == '__main__':
+    main()

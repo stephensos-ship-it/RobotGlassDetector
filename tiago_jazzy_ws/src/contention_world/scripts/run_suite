@@ -4,6 +4,7 @@
   ros2 run contention_world run_suite                     equal vs hazard, both hallways, 5 repeats
   ros2 run contention_world run_suite --repeats 1         a quick check: 4 trials
   ros2 run contention_world run_suite --loads 0 8 16      also vary the synthetic CPU load
+  ros2 run contention_world run_suite --box-ahead 0.6 --speeds 0.6   a tighter stop
   ros2 run contention_world run_suite --bag               also record the main topics per trial
 
 Each trial is a fresh trial.launch.py run, without the Gazebo window unless --gui is given.
@@ -11,8 +12,8 @@ While it runs, this script follows the trial's status and each robot's true posi
 samples the CPU monitor's readings. When it ends, the script reads the reaction the
 robot's pipeline recorded and adds a row to trials.csv. A trial whose robot controllers
 fail to start in the simulation is run again (--retries). At the end it writes
-summary.csv with averages for each variant. Results go to results/suite-<date>-<time>/
-in the repository unless --out says otherwise.
+summary.csv with averages for each variant and draws charts (plot_suite). Results go to
+results/suite-<date>-<time>/ in the repository unless --out says otherwise.
 """
 
 import argparse
@@ -34,27 +35,40 @@ LASER_X = 0.252  # TIAGo's base laser sits this far ahead of the base's centre (
 STATUS_FILE = Path(os.environ.get('TIAGO_CPU_STATUS_FILE', '/tmp/tiago-cpu-usage.json'))
 ROBOTS = ('tiago1', 'tiago2')
 STARTUP_FAILURE = 'Failed to activate controller'  # a controller spawner's error in the log
+DEFAULT_BOX_AHEAD = round(BOX_X - BOX_HALF - LASER_X - 4.0, 2)  # run_trial's default trigger
 FIELDS = [
-    'trial', 'repeat', 'scenario', 'hallway', 'policy', 'load_ms', 'cpu', 'result',
-    'attempts', 'reaction_sim_ms', 'reaction_real_ms', 'delivery_real_ms', 'seen_gap_m',
-    'rest_gap_m', 'true_gap_m', 'real_time_factor', 'cpu_system_pct', 'cpu_robot_pct',
-    'cpu_other_pct', 'core_total_pct', 'core_robot_pct', 'core_other_pct', 'wall_s', 'log',
+    'trial', 'repeat', 'scenario', 'hallway', 'box_ahead_m', 'speed_mps', 'load_ms',
+    'policy', 'cpu', 'result', 'attempts', 'reaction_sim_ms', 'reaction_real_ms',
+    'delivery_real_ms', 'reaction_distance_m', 'seen_gap_m', 'rest_gap_m', 'true_gap_m',
+    'real_time_factor', 'cpu_system_pct', 'cpu_robot_pct', 'cpu_other_pct', 'core_total_pct',
+    'core_robot_pct', 'core_other_pct', 'wall_s', 'log',
 ]
 
 
-def variants(scenarios, hallways, loads, policies, repeats):
+def variants(scenarios, hallways, boxes, speeds, loads, policies, repeats):
     """Every trial, in run order. Policies alternate from one trial to the next, so slow
     changes in the machine (heat, background work) affect each policy alike."""
     order = []
     for repeat in range(1, repeats + 1):
         for scenario in scenarios:
-            # A clear trial has no box, so the hallway choice makes no difference.
-            for hallway in (hallways[:1] if scenario == 'clear' else hallways):
-                for load in loads:
-                    for policy in policies:
-                        order.append({'repeat': repeat, 'scenario': scenario,
-                                      'hallway': hallway, 'load_ms': load, 'policy': policy})
+            # A clear trial has no box, so the hallway and box distance make no difference.
+            clear = scenario == 'clear'
+            for hallway in (hallways[:1] if clear else hallways):
+                for box in (boxes[:1] if clear else boxes):
+                    for speed in speeds:
+                        for load in loads:
+                            for policy in policies:
+                                order.append({
+                                    'repeat': repeat, 'scenario': scenario, 'hallway': hallway,
+                                    'box_ahead_m': box, 'speed_mps': speed, 'load_ms': load,
+                                    'policy': policy})
     return order
+
+
+def trigger_x(box_ahead):
+    """Where the robot must be for its box to appear box_ahead metres ahead of its laser
+    (from the laser to the box's near face), given run_trial puts the box at x = 6 m."""
+    return round(BOX_X - BOX_HALF - LASER_X - box_ahead, 3)
 
 
 class TrialRecord:
@@ -151,6 +165,9 @@ def make_row(number, variant, record, reaction, cpu, exit_code, attempts, wall_s
         'result': result, 'attempts': attempts,
         'reaction_sim_ms': ms('reaction_sim'), 'reaction_real_ms': ms('reaction_real'),
         'delivery_real_ms': ms('delivery_real'),
+        # How far the robot drove, in the simulation, before its stop command went out.
+        'reaction_distance_m': (None if reaction.get('reaction_sim') is None
+                                else reaction['reaction_sim'] * variant['speed_mps']),
         'seen_gap_m': reaction.get('seen_gap'), 'rest_gap_m': reaction.get('rest_gap'),
         'true_gap_m': true_gap, 'real_time_factor': record.real_time_factor(),
         **cpu_means(record.samples, robot, other),
@@ -169,40 +186,50 @@ def startup_failed(log_text, result):
     return STARTUP_FAILURE in log_text or result.startswith('FAIL: startup timeout')
 
 
+VARIANT = ('scenario', 'box_ahead_m', 'speed_mps', 'load_ms', 'policy')
+
+
 def summarize(rows):
-    """Per variant (scenario, load and policy, pooled over hallways and repeats): how many
-    trials passed, and averages over the passed ones."""
+    """Per variant (pooled over hallways and repeats): how many trials passed, and
+    averages over the trials whose robot reacted to its box. A robot that hit the box
+    still counts; one that never moved, because the simulation failed, doesn't."""
     groups = {}
     for row in rows:
-        groups.setdefault((row['scenario'], row['load_ms'], row['policy']), []).append(row)
+        groups.setdefault(tuple(row[key] for key in VARIANT), []).append(row)
     summary = []
-    for (scenario, load, policy), group in groups.items():
-        passed = [row for row in group if str(row['result']).startswith('PASS')]
+    for variant, group in groups.items():
+        reacted = [row for row in group if row['reaction_real_ms'] not in (None, '')]
 
         def numbers(key):
-            return [row[key] for row in passed if row[key] not in (None, '')]
+            return [row[key] for row in reacted if row[key] not in (None, '')]
         real = numbers('reaction_real_ms')
         summary.append({
-            'scenario': scenario, 'load_ms': load, 'policy': policy, 'trials': len(group),
-            'passed': len(passed),
+            **dict(zip(VARIANT, variant)), 'trials': len(group),
+            'passed': sum(str(row['result']).startswith('PASS') for row in group),
+            'reacted': len(reacted),
             'reaction_real_ms_mean': mean(real),
             'reaction_real_ms_median': statistics.median(real) if real else None,
+            'reaction_real_ms_std': statistics.stdev(real) if len(real) > 1 else None,
+            'reaction_real_ms_max': max(real) if real else None,
             'reaction_sim_ms_mean': mean(numbers('reaction_sim_ms')),
-            'rest_gap_m_mean': mean(numbers('rest_gap_m')),
+            'reaction_distance_m_mean': mean(numbers('reaction_distance_m')),
             'true_gap_m_mean': mean(numbers('true_gap_m')),
             'real_time_factor_mean': mean(numbers('real_time_factor')),
             'core_robot_pct_mean': mean(numbers('core_robot_pct')),
+            'core_other_pct_mean': mean(numbers('core_other_pct')),
         })
     return [{key: round(value, 4) if isinstance(value, float) else value
              for key, value in row.items()} for row in summary]
 
 
-def write_params(defaults, load_ms, folder):
-    """A copy of the pipelines' parameter file with a different synthetic load."""
+def write_params(defaults, load_ms, speed, folder):
+    """A copy of the pipelines' parameter file with a different synthetic load and speed."""
     import yaml
     params = yaml.safe_load(Path(defaults).read_text())
-    params['/**']['ros__parameters']['synthetic_load_ms'] = float(load_ms)
-    path = Path(folder) / f'params-load-{load_ms:g}ms.yaml'
+    settings = params['/**']['ros__parameters']
+    settings['synthetic_load_ms'] = float(load_ms)
+    settings['speed'] = float(speed)
+    path = Path(folder) / f'params-load-{load_ms:g}ms-speed-{speed:g}.yaml'
     path.write_text(yaml.safe_dump(params, sort_keys=False))
     return path
 
@@ -320,6 +347,7 @@ def run_trial(variant, args, params, folder, number, attempt, record):
             + (f'-attempt{attempt}' if attempt > 1 else ''))
     command = ['ros2', 'launch', 'contention_world', 'trial.launch.py',
                f"scenario:={variant['scenario']}", f"hallway:={variant['hallway']}",
+               f"trigger_x:={trigger_x(variant['box_ahead_m'])}",
                f"cpu_policy:={variant['policy']}", f'cpu:={args.cpu}',
                f'params_file:={params}', f"gzclient:={'True' if args.gui else 'False'}"]
     bag = None
@@ -373,6 +401,12 @@ def main():
     parser.add_argument('--loads', nargs='+', type=float,
                         help='synthetic CPU load per robot, ms of work per 20 ms '
                              '(default: the value in the pipelines\' parameter file)')
+    parser.add_argument('--box-ahead', nargs='+', type=float, default=[DEFAULT_BOX_AHEAD],
+                        help='how far ahead of the robot\'s laser its box appears, to the box\'s '
+                             f'near face, in metres (default {DEFAULT_BOX_AHEAD}); braking starts '
+                             'at 1 m')
+    parser.add_argument('--speeds', nargs='+', type=float,
+                        help='driving speed in m/s (default: the pipelines\' parameter file)')
     parser.add_argument('--repeats', type=int, default=5)
     parser.add_argument('--cpu', default=None,
                         help='CPU the pipelines share, the same for every trial '
@@ -393,21 +427,29 @@ def main():
         parser.error('--repeats must be at least 1 and --retries at least 0')
     if args.loads and any(not 0 <= load < 20 for load in args.loads):
         parser.error('each load must be at least 0 and less than 20 ms')
+    if args.speeds and any(not 0 < speed <= 1.0 for speed in args.speeds):
+        parser.error('each speed must be more than 0 and at most 1 m/s')
+    if any(not 0.1 <= box <= 4.5 for box in args.box_ahead):
+        parser.error('each --box-ahead distance must be from 0.1 to 4.5 m')
 
     from ament_index_python.packages import get_package_share_directory
+    import yaml
     defaults = Path(get_package_share_directory('contention_scheduler')) / 'config/demo.yaml'
+    settings = yaml.safe_load(defaults.read_text())['/**']['ros__parameters']
     if args.loads is None:
-        import yaml
-        args.loads = [float(yaml.safe_load(defaults.read_text())['/**']['ros__parameters']
-                            ['synthetic_load_ms'])]
+        args.loads = [float(settings['synthetic_load_ms'])]
+    if args.speeds is None:
+        args.speeds = [float(settings['speed'])]
     if args.cpu is None:
         args.cpu = str(min(os.sched_getaffinity(0)))  # as in the repository README
     root = repository_root()
     folder = args.out or root / 'results' / f"suite-{datetime.now():%Y%m%d-%H%M%S}"
     folder.mkdir(parents=True, exist_ok=False)
 
-    plan = variants(args.scenarios, args.hallways, args.loads, args.policies, args.repeats)
-    params = {load: write_params(defaults, load, folder) for load in args.loads}
+    plan = variants(args.scenarios, args.hallways, args.box_ahead, args.speeds, args.loads,
+                    args.policies, args.repeats)
+    params = {(load, speed): write_params(defaults, load, speed, folder)
+              for load in args.loads for speed in args.speeds}
     commit, dirty = git_commit(root)
     run = {'started': datetime.now().isoformat(timespec='seconds'), 'commit': commit,
            'uncommitted_changes': dirty, 'trials': len(plan), 'command': sys.argv,
@@ -448,8 +490,9 @@ def main():
                     if number > 1 or attempt > 1:
                         time.sleep(args.pause)
                     holder[0] = record = TrialRecord()
-                    exit_code, log = run_trial(variant, args, params[variant['load_ms']],
-                                               folder, number, attempt, record)
+                    exit_code, log = run_trial(
+                        variant, args, params[variant['load_ms'], variant['speed_mps']],
+                        folder, number, attempt, record)
                     text = (folder / log).read_text(errors='replace')
                     if attempt > args.retries or not startup_failed(text, record.result):
                         break
@@ -477,14 +520,16 @@ def main():
                 writer = csv.DictWriter(stream, fieldnames=list(summary[0]))
                 writer.writeheader()
                 writer.writerows(summary)
-            print('\nAverages over the passed trials of each variant (reaction from the first '
-                  'scan showing the box to the stop command):')
+            print('\nAverages per variant, over the trials whose robot reacted (reaction: '
+                  'from the first scan showing the box to the stop command):')
             for item in summary:
-                print(f"  {item['scenario']}, load {item['load_ms']:g} ms, {item['policy']}: "
-                      f"{item['passed']}/{item['trials']} passed, reaction "
+                print(f"  {label(item)}: {item['passed']}/{item['trials']} passed, reaction "
                       f"{fmt(item['reaction_real_ms_mean'], 'ms real')} "
                       f"({fmt(item['reaction_sim_ms_mean'], 'ms sim')}), stopped "
-                      f"{fmt(item['rest_gap_m_mean'], 'm', 2)} from the box")
+                      f"{fmt(item['true_gap_m_mean'], 'm', 2)} from the box")
+            # Charts, if matplotlib is there; the CSV files are the results either way.
+            subprocess.run([sys.executable, str(Path(__file__).with_name('plot_suite')),
+                            str(folder)], check=False)
         print(f'Results: {folder}', flush=True)
     return 0 if rows and all(str(row['result']).startswith('PASS') for row in rows) else 1
 
@@ -493,9 +538,18 @@ def fmt(value, unit, digits=0):
     return 'n/a' if value is None else f'{value:.{digits}f} {unit}'
 
 
+def label(item):
+    """A variant in words, for progress lines and the summary."""
+    text = f"{item['scenario']}"
+    if item['scenario'] == 'obstacle':
+        text += f", box {item['box_ahead_m']:g} m ahead"
+    return (text + f", {item['speed_mps']:g} m/s, load {item['load_ms']:g} ms, "
+            f"{item['policy']}")
+
+
 def describe(number, total, row):
-    text = (f"[{number}/{total}] {row['scenario']} hallway {row['hallway']}, {row['policy']}, "
-            f"load {row['load_ms']:g} ms: {str(row['result']).split(':')[0]}")
+    text = (f"[{number}/{total}] {label(row)}, hallway {row['hallway']}: "
+            f"{str(row['result']).split(':')[0]}")
     if row['attempts'] > 1:
         text += f" (attempt {row['attempts']})"
     if row['reaction_real_ms'] is not None:

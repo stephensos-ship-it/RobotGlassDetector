@@ -68,7 +68,9 @@ ros2 launch contention_world trial.launch.py \
 ros2 run contention_world run_suite --cpu "$PIPELINE_CPU"
 ```
 
-This runs 20 trials and writes CSV files to `results/`; see
+This runs 20 trials and writes CSV files and charts to `results/`; add, for example,
+`--loads 0 8 16 19` to sweep the competition or `--box-ahead 0.6 --speeds 0.6` for a
+tighter stop. See
 [batches of trials](tiago_jazzy_ws/src/contention_world/README.md#batches-of-trials).
 
 ## Getting started

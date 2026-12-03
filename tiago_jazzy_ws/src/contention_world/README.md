@@ -66,7 +66,16 @@ the two CPU policies with the box in each hallway, five times each (20 trials):
 ros2 run contention_world run_suite                 # equal vs hazard, both hallways, 5 repeats
 ros2 run contention_world run_suite --repeats 1     # a quick check: 4 trials
 ros2 run contention_world run_suite --loads 0 8 16  # also vary the synthetic load (ms per 20 ms)
+ros2 run contention_world run_suite --box-ahead 0.6 --speeds 0.6   # a tighter stop
 ```
+
+`--box-ahead` sets how far ahead of the robot's laser its box appears, to the box's near
+face (default 1.55 m, as in a single trial). Braking starts at 1 m, so a box that appears
+closer is already inside the braking zone. `--speeds` sets the driving speed in m/s
+(default 0.3). These two decide how much a slow reaction matters: with a near box and a
+higher speed, a delay can be the difference between stopping and hitting the box.
+Placing the box takes a moment, so it appears a little closer than asked; `seen_gap_m`
+records the real distance when the robot first saw it.
 
 Other options: `--policies`, `--hallways`, `--scenarios obstacle clear`, `--cpu`, `--gui`
 to show Gazebo, and `--bag` to also record each trial's scans, commands, true positions
@@ -79,14 +88,25 @@ Results go to `results/suite-<date>-<time>/` at the repository root (Git ignores
 on a Mac it appears in the checkout on the host):
 
 - `trials.csv`: one row per trial. It holds the settings, PASS or FAIL, the robot's
-  reaction time in simulated and real milliseconds, its stopping distance as the pipeline
-  measured it and as Gazebo's true position gives it, how fast the simulation ran
-  relative to real time, and average CPU use while the robots drove, of the whole
+  reaction time in simulated and real milliseconds, how far it drove while reacting
+  (`reaction_distance_m`, simulated reaction time × speed), its stopping distance as the
+  pipeline measured it and as Gazebo's true position gives it, how fast the simulation
+  ran relative to real time, and average CPU use while the robots drove, of the whole
   machine (`cpu_*`) and of the shared core (`core_*`).
-- `summary.csv`: for each scenario, load and policy, how many trials passed and averages
-  over the passed ones. The same is printed at the end.
+- `summary.csv`: for each variant (scenario, box distance, speed, load and policy), how
+  many trials passed, and averages, spread and worst case over the trials whose robot
+  reacted. A trial where the robot hit the box still counts; one where the simulation
+  failed and the robot never moved doesn't. The same is printed at the end.
+- `charts.png`: reaction time, distance driven while reacting, trials passed, and the
+  other robot's share of the core, each against the load, one line per policy (average,
+  with bars of one standard deviation); one row of charts per box distance and speed.
+  `histogram.png`: how often each simulated reaction time occurred, per policy.
 - one log per trial, `run.json` with the settings and Git commit, and the parameter
-  file used for each load.
+  file used for each load and speed.
+
+To redraw the charts, or pool several runs into one set, use
+`ros2 run contention_world plot_suite results/suite-A [results/suite-B ...]`; it writes
+into the first folder.
 
 Sometimes, especially on a loaded Mac, the simulation fails to start a robot's
 controllers (`Failed to activate controller` in the log), so that robot never moves.

@@ -12,6 +12,7 @@ from launch.events import Shutdown
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def end_trial(event, context):
@@ -28,11 +29,15 @@ def generate_launch_description():
     runner = Node(
         package='contention_world', executable='run_trial', output='screen',
         parameters=[{'use_sim_time': True, 'scenario': LaunchConfiguration('scenario'),
-                     'hallway': LaunchConfiguration('hallway')}],
+                     'hallway': LaunchConfiguration('hallway'),
+                     'trigger_x': ParameterValue(LaunchConfiguration('trigger_x'),
+                                                 value_type=float)}],
     )
     return LaunchDescription([
         DeclareLaunchArgument('scenario', default_value='clear', choices=['clear', 'obstacle']),
         DeclareLaunchArgument('hallway', default_value='1', choices=['1', '2']),
+        DeclareLaunchArgument('trigger_x', default_value='4.0',
+                              description='Robot position (m) that makes its box appear at 6 m'),
         DeclareLaunchArgument('gzclient', default_value='True', choices=['True', 'False']),
         DeclareLaunchArgument('cpu', default_value='auto',
                              description='Shared pipeline CPU: auto, none, or a CPU number'),

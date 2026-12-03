@@ -4,7 +4,7 @@ project(contention_world)
 find_package(ament_cmake REQUIRED)
 
 install(DIRECTORY launch worlds DESTINATION share/${PROJECT_NAME})
-install(PROGRAMS scripts/place_box scripts/run_trial scripts/run_suite
+install(PROGRAMS scripts/place_box scripts/run_trial scripts/run_suite scripts/plot_suite
   DESTINATION lib/${PROJECT_NAME})
 
 if(BUILD_TESTING)
