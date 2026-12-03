@@ -155,22 +155,32 @@ def write_trials(folder, rows):
         writer.writerows(rows)
 
 
-def test_chart_points_average_each_policy_at_each_load(tmp_path):
-    rows = [row('equal', 'PASS', 50.0), row('equal', 'PASS', 54.0),
-            row('equal', 'PASS', 90.0, load=19.0), row('hazard', 'PASS', 15.0)]
+def test_charts_compare_the_policies_under_the_same_conditions(tmp_path):
+    rows = [row('equal', 'PASS: both robots reached their trial stopping conditions', 50.0),
+            row('equal', 'FAIL: collision with a trial wall or box', 90.0, true_gap=0.02),
+            row('hazard', 'PASS: both robots reached their trial stopping conditions', 15.0),
+            row('hazard', 'FAIL: trial timeout', None, true_gap=4.55)]  # never moved
     write_trials(tmp_path / 'run', rows)
     read = plot.read_rows([tmp_path / 'run'])
-    points = plot.series(read, plot.scaled('reaction_real_ms', 1))
-    assert points['equal'][0][:2] == (16.0, 52.0) and points['equal'][1][:2] == (19.0, 90.0)
-    assert points['equal'][0][2] == pytest.approx(2.828, abs=0.001)  # standard deviation
-    assert points['hazard'] == [(16.0, 15.0, 0.0, 1)]
-    assert plot.series(read, plot.passed)['equal'][0][1] == 100.0
+    (title, trials), = plot.conditions(read)  # one load in the run: the load isn't named
+    assert title == 'Box appears 1.55 m ahead, robot at 0.3 m/s' and len(trials) == 4
+    assert plot.values(trials, 'equal', plot.reaction) == [50.0, 90.0]
+    assert plot.values(trials, 'equal', plot.stopped_cm) == pytest.approx([79.0, 0.0])  # hit: 0
+    assert plot.values(trials, 'equal', plot.stopped_in_time) == [True, False]
+    assert plot.values(trials, 'hazard', plot.stopped_in_time) == [True]  # the stall is left out
+
+
+def test_several_loads_get_their_own_row_of_charts(tmp_path):
+    rows = [row('equal', 'PASS', 50.0), row('equal', 'PASS', 60.0, load=19.0)]
+    write_trials(tmp_path / 'run', rows)
+    titles = [title for title, _ in plot.conditions(plot.read_rows([tmp_path / 'run']))]
+    assert titles == ['Box appears 1.55 m ahead, robot at 0.3 m/s, CPU load 16',
+                      'Box appears 1.55 m ahead, robot at 0.3 m/s, CPU load 19']
 
 
 def test_charts_are_drawn(tmp_path):
     pytest.importorskip('matplotlib')
-    rows = [row('equal', 'PASS', 50.0), row('hazard', 'FAIL: collision', 15.0)]
+    rows = [row('equal', 'PASS', 50.0), row('hazard', 'FAIL: collision', 15.0, true_gap=0.0)]
     write_trials(tmp_path / 'run', rows)
     plot.draw(plot.read_rows([tmp_path / 'run']), tmp_path / 'run')
     assert (tmp_path / 'run/charts.png').stat().st_size > 0
-    assert (tmp_path / 'run/histogram.png').stat().st_size > 0

@@ -97,10 +97,11 @@ on a Mac it appears in the checkout on the host):
   many trials passed, and averages, spread and worst case over the trials whose robot
   reacted. A trial where the robot hit the box still counts; one where the simulation
   failed and the robot never moved doesn't. The same is printed at the end.
-- `charts.png`: reaction time, distance driven while reacting, trials passed, and the
-  other robot's share of the core, each against the load, one line per policy (average,
-  with bars of one standard deviation); one row of charts per box distance and speed.
-  `histogram.png`: how often each simulated reaction time occurred, per policy.
+- `charts.png`: equal sharing against hazard priority, a bar for the average and a dot
+  for every trial: how fast the robot reacted (real time), how close to the box it
+  stopped, how many trials stopped in time, and the other robot's share of the shared
+  core (what priority costs it). A run with several box distances, speeds or loads gets
+  one row of charts for each.
 - one log per trial, `run.json` with the settings and Git commit, and the parameter
   file used for each load and speed.
 

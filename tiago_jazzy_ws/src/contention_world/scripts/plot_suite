@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Draw charts from run_suite's results.
+"""Draw charts from run_suite's results: equal sharing against hazard priority.
 
-  ros2 run contention_world plot_suite results/suite-20261203-035147
+  ros2 run contention_world plot_suite results/suite-20261203-045236
   ros2 run contention_world plot_suite results/suite-A results/suite-B    pool several runs
 
-Writes into the first folder:
-  charts.png     reaction time, distance driven while reacting, pass rate, and the other
-                 robot's share of the shared core, each against the synthetic load, one
-                 line per CPU policy (average, with bars of one standard deviation). One
-                 row of charts per box distance and speed.
-  histogram.png  how often each simulated reaction time occurred, per policy. The
-                 controller runs every 10 ms, so the times should fall in steps.
+Writes charts.png into the first folder. Each chart compares the two CPU policies, with a
+bar for the average and a dot for every trial:
+  1. how fast the robot reacted (from seeing the box to sending the stop command, real time)
+  2. how close to the box it stopped
+  3. how many trials stopped in time
+  4. the other robot's share of the shared CPU core (what priority costs it)
+A run with several box distances, speeds or loads gets one row of charts for each.
 """
 
 import csv
@@ -18,12 +18,13 @@ from pathlib import Path
 import statistics
 import sys
 
-NUMBERS = ('box_ahead_m', 'speed_mps', 'load_ms', 'reaction_sim_ms', 'reaction_real_ms',
-           'reaction_distance_m', 'core_other_pct')
+POLICIES = {'equal': ('Equal sharing', '#7f8c9a'), 'hazard': ('Hazard priority', '#e67e22')}
+NUMBERS = ('box_ahead_m', 'speed_mps', 'load_ms', 'reaction_real_ms', 'true_gap_m',
+           'core_other_pct')
 
 
 def read_rows(folders):
-    """trials.csv from each folder, with numbers as floats and blanks as None."""
+    """The obstacle trials in each folder's trials.csv, numbers as floats, blanks as None."""
     rows = []
     for folder in folders:
         with open(Path(folder) / 'trials.csv', newline='') as stream:
@@ -34,34 +35,50 @@ def read_rows(folders):
     return [row for row in rows if row['scenario'] == 'obstacle']
 
 
-def series(rows, value):
-    """For each policy, sorted by load: (load, average, standard deviation, trials).
-    `value` turns a row into the number to average, or None to leave the row out."""
-    points = {}
-    for row in rows:
-        number = value(row)
-        if number is not None:
-            points.setdefault(row['policy'], {}).setdefault(row['load_ms'], []).append(number)
-    return {policy: [(load, statistics.fmean(values),
-                      statistics.stdev(values) if len(values) > 1 else 0.0, len(values))
-                     for load, values in sorted(by_load.items())]
-            for policy, by_load in sorted(points.items())}
+def conditions(rows):
+    """The trials grouped by the conditions that stay fixed within a comparison, each
+    with a plain title. The load is only named when a run used more than one."""
+    keys = sorted({(row['box_ahead_m'], row['speed_mps'], row['load_ms']) for row in rows})
+    several_loads = len({load for _, _, load in keys}) > 1
+    groups = []
+    for box, speed, load in keys:
+        title = f'Box appears {box:g} m ahead, robot at {speed:g} m/s'
+        if several_loads:
+            title += f', CPU load {load:g}'
+        groups.append((title, [row for row in rows
+                               if (row['box_ahead_m'], row['speed_mps'], row['load_ms'])
+                               == (box, speed, load)]))
+    return groups
 
 
-def passed(row):
-    return 100.0 if row['result'].startswith('PASS') else 0.0
+def values(rows, policy, value):
+    """One number per trial of this policy; trials without that measurement are left out."""
+    return [number for number in (value(row) for row in rows if row['policy'] == policy)
+            if number is not None]
 
 
-def scaled(key, factor):
-    return lambda row: None if row[key] is None else row[key] * factor
+def reaction(row):
+    return row['reaction_real_ms']
 
 
-CHARTS = [  # (title, y-axis label, value)
-    ('Reaction time (real)', 'ms', scaled('reaction_real_ms', 1)),
-    ('Distance driven while reacting', 'cm', scaled('reaction_distance_m', 100)),
-    ('Trials passed', '%', passed),
-    ("Other robot's share of the core", '%', scaled('core_other_pct', 1)),
-]
+def stopped_cm(row):
+    """How far short of the box the robot stopped; 0 if it hit the box."""
+    if row['result'].startswith('FAIL: collision'):
+        return 0.0
+    return None if row['true_gap_m'] is None else max(row['true_gap_m'], 0.0) * 100
+
+
+def stopped_in_time(row):
+    """Did the robot stop before reaching the box? None if the trial never got that far."""
+    if row['result'].startswith('PASS'):
+        return True
+    if row['result'].startswith('FAIL: collision') or 'without stopping' in row['result']:
+        return False
+    return None
+
+
+def other_robot(row):
+    return row['core_other_pct']
 
 
 def draw(rows, folder):
@@ -69,38 +86,56 @@ def draw(rows, folder):
     matplotlib.use('Agg')
     from matplotlib import pyplot
 
-    conditions = sorted({(row['box_ahead_m'], row['speed_mps']) for row in rows})
-    figure, axes = pyplot.subplots(len(conditions), len(CHARTS), squeeze=False,
-                                   figsize=(4.2 * len(CHARTS), 3.4 * len(conditions)))
-    for line, (box, speed) in enumerate(conditions):
-        subset = [row for row in rows if (row['box_ahead_m'], row['speed_mps']) == (box, speed)]
-        for column, (title, unit, value) in enumerate(CHARTS):
+    groups = conditions(rows)
+    policies = [policy for policy in POLICIES if any(row['policy'] == policy for row in rows)]
+    names = [POLICIES[policy][0] for policy in policies]
+    colours = [POLICIES[policy][1] for policy in policies]
+    figure, axes = pyplot.subplots(len(groups), 4, squeeze=False,
+                                   figsize=(15, 3.8 * len(groups) + 0.6))
+    for line, (title, subset) in enumerate(groups):
+        charts = [
+            ('How fast it reacted', 'milliseconds (lower is better)', reaction),
+            ('How close to the box it stopped', 'centimetres (0 = hit the box)', stopped_cm),
+            ('Stopped in time', 'trials', None),
+            ("Other robot's share of the CPU", '% of the shared core', other_robot),
+        ]
+        for column, (name, unit, value) in enumerate(charts):
             axis = axes[line][column]
-            for policy, points in series(subset, value).items():
-                loads, averages, spreads, _ = zip(*points)
-                axis.errorbar(loads, averages, yerr=spreads, marker='o', capsize=4, label=policy)
-            axis.set_title(f'{title}\nbox {box:g} m ahead, {speed:g} m/s', fontsize=10)
-            axis.set_xlabel('synthetic load per robot (ms per 20 ms)')
-            axis.set_ylabel(unit)
-            axis.set_ylim(0, 105 if unit == '%' else None)  # from zero, so gaps aren't exaggerated
-            axis.grid(alpha=0.3)
-            if column == 0:
-                axis.legend(title='CPU policy')
+            if value is None:  # stopped in time: stacked counts
+                outcomes = [values(subset, policy, stopped_in_time) for policy in policies]
+                good = [sum(outcome) for outcome in outcomes]
+                bad = [len(outcome) - sum(outcome) for outcome in outcomes]
+                axis.bar(names, good, color=colours, label='stopped in time')
+                axis.bar(names, bad, bottom=good, color='#c0392b', label='hit the box')
+                for x, (ok, total) in enumerate(zip(good, map(len, outcomes))):
+                    axis.text(x, ok + (total - ok), f'{ok} of {total}', ha='center',
+                              va='bottom', fontsize=10)
+                if any(bad):
+                    axis.legend(fontsize=8)
+                axis.set_ylim(0, max([len(o) for o in outcomes] + [1]) * 1.25)
+                axis.yaxis.get_major_locator().set_params(integer=True)  # whole trials
+            else:
+                for x, policy in enumerate(policies):
+                    numbers = values(subset, policy, value)
+                    if not numbers:
+                        continue
+                    average = statistics.fmean(numbers)
+                    axis.bar(x, average, color=colours[x], alpha=0.85, width=0.6)
+                    axis.scatter([x + 0.18 * ((i % 5) - 2) / 2 for i in range(len(numbers))],
+                                 numbers, color='black', s=12, zorder=3)
+                    axis.text(x, average, f' {average:.0f}', ha='center', va='bottom',
+                              fontsize=10, fontweight='bold')
+                axis.set_xticks(range(len(policies)), names)
+                axis.set_ylim(0, None)
+            axis.set_title(name, fontsize=11, fontweight='bold')
+            axis.set_ylabel(unit, fontsize=9)
+            axis.grid(axis='y', alpha=0.3)
+        axes[line][0].annotate(title, (0, 1.18), xycoords='axes fraction', fontsize=11,
+                               fontstyle='italic')
+    figure.suptitle('Does giving the robot facing a box CPU priority help it stop?',
+                    fontsize=13, fontweight='bold')
     figure.tight_layout()
     figure.savefig(Path(folder) / 'charts.png', dpi=120)
-
-    figure, axis = pyplot.subplots(figsize=(6, 3.6))
-    for policy in sorted({row['policy'] for row in rows}):
-        times = [row['reaction_sim_ms'] for row in rows
-                 if row['policy'] == policy and row['reaction_sim_ms'] is not None]
-        if times:
-            axis.hist(times, bins=range(0, int(max(times)) + 11, 5), alpha=0.6, label=policy)
-    axis.set_title('Reaction times (simulated)')
-    axis.set_xlabel('ms')
-    axis.set_ylabel('trials')
-    axis.legend(title='CPU policy')
-    figure.tight_layout()
-    figure.savefig(Path(folder) / 'histogram.png', dpi=120)
 
 
 def main():
@@ -113,7 +148,7 @@ def main():
         draw(rows, sys.argv[1])
     except ImportError:
         sys.exit('Charts need matplotlib (python3-matplotlib); the CSV files have the results.')
-    print(f'Charts: {Path(sys.argv[1]) / "charts.png"} and histogram.png')
+    print(f'Charts: {Path(sys.argv[1]) / "charts.png"}')
 
 
 if __name__ == '__main__':
